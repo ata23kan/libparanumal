@@ -89,10 +89,7 @@ void bns_t::Report(dfloat time, int tstep){
     }
   }
 
-  if(testCase==2){
-    ComputeForces(time);
-  }
-  if(testCase==5){
+  if (settings.compareSetting("REPORT FORCES","TRUE")) {
     ComputeForces(time);
   }
 
@@ -246,6 +243,7 @@ void bns_t::ComputeForces(const dfloat T){
 
   // ALE updates geometric factors on device, so refresh host-side copies before writing.
   mesh.o_sgeo.copyTo(mesh.sgeo);
+  o_q.copyTo(q); // Report calls this before its own copy in OUTPUT TO FILE
 
   const dfloat rhoRef = 1.0;
   const dfloat pRef = RT*rhoRef;
@@ -351,15 +349,20 @@ void bns_t::ComputeForces(const dfloat T){
   }
 
   dfloat gFVx_fin = FVx_fin, gFPx_fin = FPx_fin, gFVx_body = FVx_body, gFPx_body = FPx_body;
-  // dfloat gFVx = FVx; 
-  // dfloat gFVy = FVy; 
-  // dfloat gFPx = FPx; 
-  // dfloat gFPy = FPy; 
+  dfloat gFVx = FVx, gFVy = FVy, gFPx = FPx, gFPy = FPy;
+  if(mesh.dim==2){
+    comm.Allreduce(gFVx, Comm::Sum);
+    comm.Allreduce(gFVy, Comm::Sum);
+    comm.Allreduce(gFPx, Comm::Sum);
+    comm.Allreduce(gFPy, Comm::Sum);
+  }
 
-  comm.Allreduce(gFVx_fin, Comm::Sum);
-  comm.Allreduce(gFPx_fin, Comm::Sum);
-  comm.Allreduce(gFVx_body, Comm::Sum);
-  comm.Allreduce(gFPx_body, Comm::Sum);
+  if(mesh.dim==3){ // fin/body split is only accumulated and written in 3D
+    comm.Allreduce(gFVx_fin, Comm::Sum);
+    comm.Allreduce(gFPx_fin, Comm::Sum);
+    comm.Allreduce(gFVx_body, Comm::Sum);
+    comm.Allreduce(gFPx_body, Comm::Sum);
+  }
 
   // comm.Allreduce(gFVx, Comm::Sum);
   // comm.Allreduce(gFVy, Comm::Sum);
@@ -380,8 +383,9 @@ void bns_t::ComputeForces(const dfloat T){
     char fname[BUFSIZ];
     sprintf(fname, "%s_BNSForceData_N%d.dat", force_name.c_str(), mesh.N);
     FILE *fp; fp = fopen(fname, "a");  
-    // if(mesh.dim==2)
-    //   fprintf(fp, "%.4e %.8e %.8e %.8e %.8e\n", T, gFVx,  gFVy,  gFPx,  gFPy); 
+    // 2D: time, viscous Fx, viscous Fy, pressure Fx, pressure Fy on wall tag 1
+    if(mesh.dim==2)
+      fprintf(fp, "%.8e %.8e %.8e %.8e %.8e\n", T, gFVx, gFVy, gFPx, gFPy);
     
     if(mesh.dim==3)
       fprintf(fp, "%.4e %.8e %.8e %.8e %.8e\n", T, gFVx_fin, gFPx_fin, gFVx_body, gFPx_body); 
