@@ -1,0 +1,113 @@
+[FORMAT]
+2.0
+
+[DATA FILE]
+data/bnsAleSevere2D.h
+
+[ALE TEST]
+SOLVEMESH
+
+[MESH FILE]
+mesh/flexible_rod_pml_fine.msh
+
+[MESH DIMENSION]
+2
+
+[ELEMENT TYPE] # number of edges
+3
+
+[POLYNOMIAL DEGREE]
+3
+
+[THREAD MODEL]
+CUDA
+
+[PLATFORM NUMBER]
+0
+
+[DEVICE NUMBER]
+0
+
+[VISCOSITY]
+0.001
+
+[SPEED OF SOUND]
+1.0
+
+[PML PROFILE ORDER]
+4
+
+[PML SIGMAX MAX]
+50
+
+[PML SIGMAY MAX]
+50
+
+[PML INTEGRATION]
+COLLOCATION
+
+[TIME INTEGRATOR]
+SARK4
+
+[START TIME]
+0
+
+[FINAL TIME]
+67
+
+[OUTPUT INTERVAL]
+1
+
+[OUTPUT TO FILE]
+TRUE
+
+[OUTPUT FILE NAME]
+bnsSevere
+
+
+#################################################
+################## MDS Options ##################
+#################################################
+
+# can be PCG, FPCG, NBPCG, NBFPCG, PGMRES or PMINRES
+[MDS LINEAR SOLVER]
+PCG
+
+[MDS SOLVER TOLERANCE]
+1.0e-3
+
+[MDS INITIAL GUESS STRATEGY]
+LAST
+
+# Linear Elasticity does not work with PML
+[MDS DEFORMATION METHOD]
+LAPLACIAN
+
+# can be NONE, JACOBI, PARALMOND (Only for Laplacian deformation)
+[MDS PRECONDITIONER]
+PARALMOND
+#JACOBI
+#NONE
+
+###########################################
+
+########## ParAlmond Options ##############
+
+# can be KCYCLE, or VCYCLE
+# can add the EXACT and NONSYM option
+[MDS PARALMOND CYCLE]
+VCYCLE
+
+# can be SMOOTHED or UNSMOOTHED
+[MDS PARALMOND AGGREGATION]
+SMOOTHED
+
+# can be DAMPEDJACOBI or CHEBYSHEV
+[MDS PARALMOND SMOOTHER]
+CHEBYSHEV
+
+# can be any integer >0
+[MDS PARALMOND CHEBYSHEV DEGREE]
+2
+
+###########################################

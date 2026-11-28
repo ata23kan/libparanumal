@@ -1,0 +1,123 @@
+# MN5 A/B test of the grid-velocity method on the plunging NACA0012 airfoil
+# (rigid heave h = H0 sin(OMEGA t), H0 = 0.08, OMEGA = 0.575, Re ~ 925, PML).
+# setupMdsAirfoil{LinearSolve,LinearSolveLocal,PseudoTimeLocal,Reference}MN5Tri2D.rc
+# differ only in [MESH VELOCITY METHOD], [PSEUDO TIME JACOBI WEIGHT],
+# [MDS SOLVER TOLERANCE] and [OUTPUT FILE NAME]. Run all on the same nodes/GPUs.
+# This run: element-local linear solve (same iterates as LinearSolve; timing, and its forces must match LinearSolve).
+#
+# The directory of [OUTPUT FILE NAME] must exist before the run (the force
+# file is opened without a check), and the force file is APPENDED to:
+# delete <name>_BNSForceData_N3.dat before re-running with the same name.
+
+[FORMAT]
+2.0
+
+[DATA FILE]
+data/bnsAleAirfoil2D.h
+
+[ALE TEST]
+SOLVEMESH
+
+# LINEARSOLVE | LINEARSOLVELOCAL | PSEUDOTIME | PSEUDOTIMELOCAL
+[MESH VELOCITY METHOD]
+LINEARSOLVELOCAL
+
+# PSEUDOTIME and PSEUDOTIMELOCAL: v <- v + omega D^{-1}(b - A v)
+[PSEUDO TIME JACOBI WEIGHT]
+0.5
+
+[MESH FILE]
+mesh/plunging_airfoil_mid.msh
+
+[MESH DIMENSION]
+2
+
+[ELEMENT TYPE] # number of edges
+3
+
+[POLYNOMIAL DEGREE]
+3
+
+[THREAD MODEL]
+CUDA
+
+[PLATFORM NUMBER]
+0
+
+[DEVICE NUMBER]
+0
+
+[VISCOSITY]
+0.0001081081
+
+[SPEED OF SOUND]
+1.0
+
+# fixed dt = CFL*hmin/(sqrt(3) c (N+1)^2) from the initial mesh;
+# 0.3: dt ~ 2.9e-4, ~3.5e5 steps to T=100
+[CFL NUMBER]
+0.3
+
+[PML PROFILE ORDER]
+4
+
+[PML SIGMAX MAX]
+50
+
+[PML SIGMAY MAX]
+50
+
+[PML INTEGRATION]
+COLLOCATION
+
+[TIME INTEGRATOR]
+SARK4
+
+[START TIME]
+0
+
+# period 2 pi/OMEGA = 10.93: about 9 periods
+[FINAL TIME]
+100
+
+# forces, norm and min Jacobian are written at every output time
+# (about 110 samples per period); keep it the same in all runs
+[OUTPUT INTERVAL]
+0.1
+
+# no field output: forces and diagnostics are still written
+[OUTPUT TO FILE]
+FALSE
+
+[MOVEMESH TIMING]
+FALSE
+
+# <name>_BNSForceData_N3.dat: time, viscous Fx, viscous Fy, pressure Fx, pressure Fy
+[REPORT FORCES]
+TRUE
+
+[OUTPUT FILE NAME]
+/gpfs/scratch/etur79/performance/airfoil/AirfoilLinearSolveLocal
+
+
+#################################################
+################## MDS Options ##################
+#################################################
+
+[MDS LINEAR SOLVER]
+PCG
+
+[MDS LINEAR SOLVER STOPPING CRITERION]
+ABS/REL-RHS-2NORM
+
+[MDS SOLVER TOLERANCE]
+1.0e-3
+
+[MDS INITIAL GUESS STRATEGY]
+LAST
+
+[MDS DEFORMATION METHOD]
+LAPLACIAN
+
+[MDS PRECONDITIONER]
+JACOBI

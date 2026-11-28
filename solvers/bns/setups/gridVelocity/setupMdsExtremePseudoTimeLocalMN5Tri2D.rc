@@ -1,0 +1,117 @@
+# MN5 A/B test of the grid-velocity method: setupMdsExtremeLinearSolveMN5Tri2D.rc,
+# setupMdsExtremePseudoTimeMN5Tri2D.rc and setupMdsExtremePseudoTimeLocalMN5Tri2D.rc
+# are identical except for [MESH VELOCITY METHOD], [PSEUDO TIME JACOBI WEIGHT]
+# (pseudo-time only) and [OUTPUT FILE NAME]. Run all on the same nodes/GPUs.
+
+[FORMAT]
+2.0
+
+[DATA FILE]
+data/bnsAleExtreme2D.h
+
+[ALE TEST]
+SOLVEMESH
+
+# LINEARSOLVE: Jacobi-PCG solve in every RK stage (settings below)
+# PSEUDOTIME : one Jacobi-scaled pseudo-time step per stage, after one
+#              converged solve in the first call (uses the same MDS settings)
+# PSEUDOTIMELOCAL: the same step on element-local storage, both directions,
+#              one gather-scatter per call (2D Laplacian only)
+[MESH VELOCITY METHOD]
+PSEUDOTIMELOCAL
+
+# PSEUDOTIME and PSEUDOTIMELOCAL: v <- v + omega D^{-1}(b - A v)
+[PSEUDO TIME JACOBI WEIGHT]
+0.5
+
+[MESH FILE]
+mesh/flexible_rod_pml_fine.msh
+
+[MESH DIMENSION]
+2
+
+[ELEMENT TYPE] # number of edges
+3
+
+[POLYNOMIAL DEGREE]
+3
+
+[THREAD MODEL]
+CUDA
+
+[PLATFORM NUMBER]
+0
+
+[DEVICE NUMBER]
+0
+
+[VISCOSITY]
+0.001
+
+[SPEED OF SOUND]
+1.0
+
+[PML PROFILE ORDER]
+4
+
+[PML SIGMAX MAX]
+50
+
+[PML SIGMAY MAX]
+50
+
+[PML INTEGRATION]
+COLLOCATION
+
+[TIME INTEGRATOR]
+SARK4
+
+[START TIME]
+0
+
+[FINAL TIME]
+10
+
+[OUTPUT INTERVAL]
+1
+
+# no field output, so file I/O does not enter the timing
+[OUTPUT TO FILE]
+FALSE
+
+# TRUE times every MoveMesh call (prints its share of the time loop) but adds
+# a device sync + barrier at both ends of each call: use it in a separate run,
+# not in the timed A/B. The time-loop wall time is always printed.
+[MOVEMESH TIMING]
+FALSE
+
+[REPORT FORCES]
+FALSE
+
+# prefix of the diagnostics CSV (min relative Jacobian etc.)
+[OUTPUT FILE NAME]
+/gpfs/scratch/etur79/performance/pseudotime/ExtremePseudoTimeLocal
+
+
+#################################################
+################## MDS Options ##################
+#################################################
+
+[MDS LINEAR SOLVER]
+PCG
+
+# ABS/REL-RHS-2NORM  ->  TOL = tol^2 * ||b||^2 (as in the earlier MN5 runs with LAST)
+[MDS LINEAR SOLVER STOPPING CRITERION]
+ABS/REL-RHS-2NORM
+
+[MDS SOLVER TOLERANCE]
+1.0e-3
+
+[MDS INITIAL GUESS STRATEGY]
+LAST
+
+[MDS DEFORMATION METHOD]
+LAPLACIAN
+
+[MDS PRECONDITIONER]
+JACOBI
