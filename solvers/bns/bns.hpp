@@ -108,7 +108,24 @@ public:
   // Mesh deformation for ALE
   mdsSettings_t mdsSettings;
   mds_t mdsSolver;
-  linearSolver_t<dfloat> mdsLinearSolver;
+
+  /* One linear solver object per coordinate direction (one in total for
+     LINEARELASTIC). They share the mds_t operator and preconditioner but each
+     carries its own initial-guess history, so the x-solve is never started
+     from a y-solution.                                                       */
+  memory<linearSolver_t<dfloat>> mdsLinearSolvers;
+  int mdsNdirs;
+
+  /* Pseudo-time grid velocity ([MESH VELOCITY METHOD] PSEUDOTIME): one
+     Jacobi-scaled forward Euler step of dv/ds = D^{-1}(b - A v), of size
+     mdsPseudoOmega, in every MoveMesh call instead of solving A v = b. The
+     first call solves A v = b to convergence (converged start).               */
+  int mdsPseudoTime;
+  int mdsPcg1;                      // EXPERIMENTAL [MESH VELOCITY METHOD] PCG1
+  int mdsPseudoStarted;             // 0 until the converged start is done
+  dfloat mdsPseudoOmega;            // Jacobi weight = pseudo-time step
+  deviceMemory<dfloat> o_GvPseudo;  // gathered v per direction, kept between calls
+
   dfloat mdsTOL, mdsLambda, mdsMu;
   int mdsNfields, Niter;
   memory<dfloat> mapB;  // boundary flag of face nodes
@@ -123,6 +140,17 @@ public:
   kernel_t velInterpolationKernel, posInterpolationKernel;
   kernel_t initialPositionKernel;
   kernel_t explicitDeformationKernel;
+
+  int solver_max_iter;
+
+  /* Timing. The time loop is always timed (one sync before and after).
+     [MOVEMESH TIMING] TRUE also times every MoveMesh call; that adds a
+     platform.finish() and a barrier at the start and end of each call.     */
+  int moveMeshTiming;
+  double moveMeshTime;   // accumulated MoveMesh wall time on this rank (s)
+  dlong moveMeshCalls;
+  deviceMemory<dfloat> o_wJ0; // Initial Jacobian field for relative deformation calculation
+  kernel_t relativeJacobianKernel;
 
   bns_t() = default;
   bns_t(platform_t &_platform, mesh_t &_mesh,
@@ -182,7 +210,8 @@ public:
                        deviceMemory<dfloat>& o_Q, deviceMemory<dfloat>& o_pmlQ,
                        deviceMemory<dfloat>& o_RHS, deviceMemory<dfloat>& o_pmlRHS,
                        deviceMemory<dfloat>& o_fQM, const dfloat T);
-  void MoveMesh(deviceMemory<dfloat>& o_VX, deviceMemory<dfloat>& o_rhsX, const dfloat T);
+  void MoveMesh(deviceMemory<dfloat>& o_VX, deviceMemory<dfloat>& o_rhsX,
+                const dfloat T, const dfloat stageDt);
 
   void UpdateGeo(deviceMemory<dfloat>& o_VX);
 

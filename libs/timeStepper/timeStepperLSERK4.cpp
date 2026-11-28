@@ -277,7 +277,7 @@ void lserk4::ALEStep(solver_t& solver,
     dfloat currentTime = time + rkc[rk]*_dt;
 
     // Find the mesh velocity at the vertices
-    solver.MoveMesh(o_VX, o_rhsX, currentTime);
+    solver.MoveMesh(o_VX, o_rhsX, currentTime, rkc[rk]*_dt);
 
     // // Update the positions using Runge-Kutta
     // updateKernel(NAle, _dt, rka[rk], rkb[rk],

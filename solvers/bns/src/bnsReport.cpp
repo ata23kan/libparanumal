@@ -41,7 +41,53 @@ void bns_t::Report(dfloat time, int tstep){
   o_Mq.free();
 
   if(mesh.rank==0)
-    printf("%5.2f (%d), %5.4f (time, timestep, norm)\n", time, tstep, norm2);
+    printf("%5.2f (%d), %18.12e (time, timestep, norm)\n", time, tstep, norm2);
+
+  /* ------------------------------------------------------------------ *
+   * Solver diagnostics.
+   *
+   * These used to live inside the OUTPUT TO FILE branch, which forced a
+   * choice between measuring the solver and observing it: switching VTU
+   * output off to get clean timings also switched off the minimum relative
+   * Jacobian, the iteration count and the force history. They are cheap
+   * (one small kernel plus one reduction) so they now run on every Report
+   * call regardless of whether fields are written.
+   * ------------------------------------------------------------------ */
+  {
+    static int diagHeader = 1;
+
+    deviceMemory<dfloat> o_wJRel = platform.reserve<dfloat>(mesh.Nelements);
+    relativeJacobianKernel(mesh.Nelements, mesh.o_wJ, o_wJ0, o_wJRel);
+
+    dfloat min_jac = platform.linAlg().min(mesh.Nelements, o_wJRel, comm);
+    comm.Allreduce(min_jac, Comm::Min);
+    o_wJRel.free();
+
+    if (comm.rank()==0){
+      printf("Min Relative Jacobian: %lf\n", min_jac);
+      printf("Solver maximum iteration: %d\n", solver_max_iter);
+
+      std::string diagName;
+      settings.getSetting("OUTPUT FILE NAME", diagName);
+      char dname[BUFSIZ];
+      sprintf(dname, "%s_diagnostics.csv", diagName.c_str());
+
+      FILE *dfp = fopen(dname, diagHeader ? "w" : "a");
+      if (dfp) {
+        if (diagHeader) {
+          fprintf(dfp, "time,tstep,norm2,minRelJac,mdsIter\n");
+          diagHeader = 0;
+        }
+        fprintf(dfp, "%.8e,%d,%.12e,%.12e,%d\n",
+                time, tstep, norm2, min_jac, solver_max_iter);
+        fclose(dfp);
+      }
+    }
+  }
+
+  if (settings.compareSetting("REPORT FORCES","TRUE")) {
+    ComputeForces(time);
+  }
 
   if (settings.compareSetting("OUTPUT TO FILE","TRUE")) {
 
@@ -80,14 +126,10 @@ void bns_t::Report(dfloat time, int tstep){
     char fname[BUFSIZ];
     sprintf(fname, "%s_%04d_%04d.vtu", name.c_str(), mesh.rank, frame++);
     PlotFields(q, Vort, std::string(fname));
-      
-    if(testCase==2){
-      ComputeForces(time);
-    }
-    if(testCase==5){
-      ComputeForces(time);
-    }
-    
+
+    /* minimum relative Jacobian, iteration count and ComputeForces moved
+       above -- they are diagnostics, not field output. */
+
     if(testCase==1){
       char fname2[BUFSIZ];
       sprintf(fname2, "%s_error_%04d_%04d.vtu", name.c_str(), mesh.rank, error_frame++);
@@ -197,6 +239,7 @@ void bns_t::ComputeForces(const dfloat T){
 
   // ALE updates geometric factors on device, so refresh host-side copies before writing.
   mesh.o_sgeo.copyTo(mesh.sgeo);
+  o_q.copyTo(q); // Report calls this before its own copy in OUTPUT TO FILE
 
   const dfloat rhoRef = 1.0;
   const dfloat pRef = RT*rhoRef;
@@ -302,15 +345,20 @@ void bns_t::ComputeForces(const dfloat T){
   }
 
   dfloat gFVx_fin = FVx_fin, gFPx_fin = FPx_fin, gFVx_body = FVx_body, gFPx_body = FPx_body;
-  // dfloat gFVx = FVx; 
-  // dfloat gFVy = FVy; 
-  // dfloat gFPx = FPx; 
-  // dfloat gFPy = FPy; 
+  dfloat gFVx = FVx, gFVy = FVy, gFPx = FPx, gFPy = FPy;
+  if(mesh.dim==2){
+    comm.Allreduce(gFVx, Comm::Sum);
+    comm.Allreduce(gFVy, Comm::Sum);
+    comm.Allreduce(gFPx, Comm::Sum);
+    comm.Allreduce(gFPy, Comm::Sum);
+  }
 
-  comm.Allreduce(gFVx_fin, Comm::Sum);
-  comm.Allreduce(gFPx_fin, Comm::Sum);
-  comm.Allreduce(gFVx_body, Comm::Sum);
-  comm.Allreduce(gFPx_body, Comm::Sum);
+  if(mesh.dim==3){ // fin/body split is only accumulated and written in 3D
+    comm.Allreduce(gFVx_fin, Comm::Sum);
+    comm.Allreduce(gFPx_fin, Comm::Sum);
+    comm.Allreduce(gFVx_body, Comm::Sum);
+    comm.Allreduce(gFPx_body, Comm::Sum);
+  }
 
   // comm.Allreduce(gFVx, Comm::Sum);
   // comm.Allreduce(gFVy, Comm::Sum);
@@ -331,8 +379,9 @@ void bns_t::ComputeForces(const dfloat T){
     char fname[BUFSIZ];
     sprintf(fname, "%s_BNSForceData_N%d.dat", force_name.c_str(), mesh.N);
     FILE *fp; fp = fopen(fname, "a");  
-    // if(mesh.dim==2)
-    //   fprintf(fp, "%.4e %.8e %.8e %.8e %.8e\n", T, gFVx,  gFVy,  gFPx,  gFPy); 
+    // 2D: time, viscous Fx, viscous Fy, pressure Fx, pressure Fy on wall tag 1
+    if(mesh.dim==2)
+      fprintf(fp, "%.8e %.8e %.8e %.8e %.8e\n", T, gFVx, gFVy, gFPx, gFPy);
     
     if(mesh.dim==3)
       fprintf(fp, "%.4e %.8e %.8e %.8e %.8e\n", T, gFVx_fin, gFPx_fin, gFVx_body, gFPx_body); 

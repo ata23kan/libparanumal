@@ -25,6 +25,7 @@ SOFTWARE.
 */
 
 #include "bns.hpp"
+#include "timer.hpp"
 
 void bns_t::Run(){
 
@@ -82,8 +83,27 @@ void bns_t::Run(){
   timeStepper.SetTimeStep(dt);
   // printf("Initial time step: %e\n", timeStepper.GetTimeStep());
 
+  // time loop wall time: one device sync + barrier before and after
+  timePoint_t loopStart = GlobalPlatformTime(platform, mesh.comm);
+
   // timeStepper.RunWithAle(*this, o_q, o_VX, startTime, finalTime);
   timeStepper.RunWithAlePml(*this, o_q, o_VX, o_pmlq, startTime, finalTime);
+
+  timePoint_t loopEnd = GlobalPlatformTime(platform, mesh.comm);
+  double loopTime = ElapsedTime(loopStart, loopEnd);
+  mesh.comm.Allreduce(loopTime, Comm::Max);
+
+  if (moveMeshTiming)
+    mesh.comm.Allreduce(moveMeshTime, Comm::Max);
+
+  if (mesh.rank==0) {
+    printf("Time loop wall time: %.4e s (%d ranks)\n", loopTime, mesh.size);
+    if (moveMeshTiming)
+      printf("MoveMesh total time: %.4e s, %lld calls, %.4e s/call, %.2f%% of the time loop\n",
+             moveMeshTime, (long long)moveMeshCalls,
+             moveMeshCalls ? moveMeshTime/moveMeshCalls : 0.0,
+             loopTime>0.0 ? 100.0*moveMeshTime/loopTime : 0.0);
+  }
 
   // output norm of final solution
   {

@@ -29,6 +29,9 @@ SOFTWARE.
 #include "timeStepper.hpp"
 #include <complex>
 
+/* sark4::RunWithAle (ALE runs) always uses a fixed time step; sark4::Run
+   (no ALE) keeps the original adaptive stepping with PID error control. */
+
 namespace libp {
 
 namespace TimeStepper {
@@ -347,6 +350,10 @@ void sark4::RunWithAle(solver_t& solver,
                 std::optional<deviceMemory<dfloat>> o_pmlq,
                 dfloat start, dfloat end) {
 
+  /* Fixed time step only: dt is never adapted and every step is accepted.
+     dt is shortened only for the final step and for an output mini-step, and
+     restored to dtFixed afterwards. */
+
   dlong Ntotal = (Nelements+NhaloElements)*Np*Nfields;
 
   /*Pre-reserve memory pool space to avoid some unnecessary re-sizing*/
@@ -368,115 +375,98 @@ void sark4::RunWithAle(solver_t& solver,
 
   dfloat outputTime = time + outputInterval;
 
-  int tstep=0, allStep=0;
+  int tstep=0;
+
+  const dfloat dtFixed = dt;
 
   //Compute Butcher Tableau
   UpdateCoefficients();
 
   while (time < end) {
 
-    LIBP_ABORT("Time step became too small at time step = " << tstep,
-               dt<dtMIN);
-    LIBP_ABORT("Solution became unstable at time step = " << tstep,
-               std::isnan(dt));
-
     //check for final timestep
     if (time+dt > end){
       dt = end-time;
+
+      //Compute Butcher Tableau (dt changed)
+      UpdateCoefficients();
     }
 
     ALEStep(solver, o_q, o_VX, o_pmlq,
             o_rkq, o_rkVX, o_rkpmlq, o_rkerr,
             time, dt);
 
-    // compute Dopri estimator
-    dfloat err = Estimater(o_q, o_rkq, o_rkerr);
+    // check for output during this step and do a mini-step
+    if (time<outputTime && time+dt>=outputTime) {
+      dfloat savedt = dt;
 
-    // dfloat err = 1e-5;  // Remove the adaptive stepping
-    // dfloat dtnew = dt;
-
-    // build controller
-    dfloat fac1 = pow(err,exp1);
-    dfloat fac = fac1/pow(facold,beta);
-
-    fac = std::max(invfactor2, std::min(invfactor1,fac/safe));
-    dfloat dtnew = dt/fac;
-
-    if (err<1.0) { //dt is accepted
-
-      // check for output during this step and do a mini-step
-      if (time<outputTime && time+dt>=outputTime) {
-        dfloat savedt = dt;
-
-        // save rkq
-        deviceMemory<dfloat> o_saveq = platform.reserve<dfloat>(N);
-        deviceMemory<dfloat> o_saveVX = platform.reserve<dfloat>(NAle);
-        deviceMemory<dfloat> o_savepmlq  = platform.reserve<dfloat>(Npml);
-        o_saveq.copyFrom(o_rkq, N, 0, properties_t("async", true));
-        o_saveVX.copyFrom(o_rkVX, NAle, 0, properties_t("async", true));
-        if (o_pmlq.has_value()) {
-          o_savepmlq.copyFrom(o_rkpmlq, Npml, 0, properties_t("async", true));
-        }
-
-        // change dt to match output
-        dt = outputTime-time;
-
-        //Compute Butcher Tableau
-        UpdateCoefficients();
-
-        // time step to output
-        ALEStep(solver, o_q, o_VX, o_pmlq,
-             o_rkq, o_rkVX, o_rkpmlq, o_rkerr,
-             time, dt);
-
-        // shift for output
-        o_rkq.copyTo(o_q, N, 0, properties_t("async", true));
-        o_rkVX.copyTo(o_VX, NAle, 0, properties_t("async", true));
-        if (o_pmlq.has_value()) {
-          o_rkpmlq.copyTo(o_pmlq.value(), Npml, 0, properties_t("async", true));
-        }
-
-        // output  (print from rkq)
-        solver.Report(outputTime,tstep);
-
-        // restore time step
-        dt = savedt;
-
-        // increment next output time
-        outputTime += outputInterval;
-
-        // accept saved rkq
-        o_saveq.copyTo(o_q, N, 0, properties_t("async", true));
-        o_saveVX.copyTo(o_VX, NAle, 0, properties_t("async", true));
-        if (o_pmlq.has_value()) {
-          o_savepmlq.copyTo(o_pmlq.value(), Npml, 0, properties_t("async", true));
-        }
-      } else {
-        // accept rkq
-        o_q.copyFrom(o_rkq, N, 0, properties_t("async", true));
-        o_VX.copyFrom(o_rkVX, NAle, 0, properties_t("async", true));
-        if (o_pmlq.has_value()) {
-          o_pmlq.value().copyFrom(o_rkpmlq, Npml, 0, properties_t("async", true));
-        }
+      // save rkq
+      deviceMemory<dfloat> o_saveq = platform.reserve<dfloat>(N);
+      deviceMemory<dfloat> o_saveVX = platform.reserve<dfloat>(NAle);
+      deviceMemory<dfloat> o_savepmlq  = platform.reserve<dfloat>(Npml);
+      o_saveq.copyFrom(o_rkq, N, 0, properties_t("async", true));
+      o_saveVX.copyFrom(o_rkVX, NAle, 0, properties_t("async", true));
+      if (o_pmlq.has_value()) {
+        o_savepmlq.copyFrom(o_rkpmlq, Npml, 0, properties_t("async", true));
       }
 
-      time += dt;
-      while (time>outputTime) outputTime+= outputInterval; //catch up next output in case dt>outputInterval
+      // change dt to match output
+      dt = outputTime-time;
 
-      constexpr dfloat errMax = 1.0e-4;  // hard coded factor ?
-      facold = std::max(err,errMax);
+      //Compute Butcher Tableau
+      UpdateCoefficients();
 
-      tstep++;
+      // time step to output
+      ALEStep(solver, o_q, o_VX, o_pmlq,
+           o_rkq, o_rkVX, o_rkpmlq, o_rkerr,
+           time, dt);
+
+      // shift for output
+      o_rkq.copyTo(o_q, N, 0, properties_t("async", true));
+      o_rkVX.copyTo(o_VX, NAle, 0, properties_t("async", true));
+      if (o_pmlq.has_value()) {
+        o_rkpmlq.copyTo(o_pmlq.value(), Npml, 0, properties_t("async", true));
+      }
+
+      // output  (print from rkq)
+      solver.Report(outputTime,tstep);
+
+      // restore time step
+      dt = savedt;
+
+      //Compute Butcher Tableau (dt changed back)
+      UpdateCoefficients();
+
+      // increment next output time
+      outputTime += outputInterval;
+
+      // accept saved rkq
+      o_saveq.copyTo(o_q, N, 0, properties_t("async", true));
+      o_saveVX.copyTo(o_VX, NAle, 0, properties_t("async", true));
+      if (o_pmlq.has_value()) {
+        o_savepmlq.copyTo(o_pmlq.value(), Npml, 0, properties_t("async", true));
+      }
     } else {
-      dtnew = dt/(std::max(invfactor1,fac1/safe));
-      solver.UpdateGeo(o_VX);   // Return the geometric factors to the beginning of the step.
+      // accept rkq
+      o_q.copyFrom(o_rkq, N, 0, properties_t("async", true));
+      o_VX.copyFrom(o_rkVX, NAle, 0, properties_t("async", true));
+      if (o_pmlq.has_value()) {
+        o_pmlq.value().copyFrom(o_rkpmlq, Npml, 0, properties_t("async", true));
+      }
     }
-    dt = dtnew;
 
-    //Compute Butcher Tableau
-    UpdateCoefficients();
+    time += dt;
+    while (time>outputTime) outputTime+= outputInterval; //catch up next output in case dt>outputInterval
 
-    allStep++;
+    tstep++;
+
+    //restore the fixed time step (it may have been shortened above)
+    if (dt!=dtFixed) {
+      dt = dtFixed;
+
+      //Compute Butcher Tableau
+      UpdateCoefficients();
+    }
   }
 }
 
@@ -505,6 +495,16 @@ void sark4::ALEStep(solver_t& solver,
     // t_rk = t + C_rk*_dt
     dfloat currentTime = time + rkC[rk]*_dt;
 
+    /* The last stage value is already the new solution (row Nrk-1 of rkA and
+       pmlrkA holds the RK4 weights) and its rhs enters with a_{Nrk-1,Nrk-1}=0,
+       i.e. only the embedded error estimate. With a fixed dt that estimate is
+       never read, so the mesh velocity, fluid stage and rhs evaluation of the
+       last stage are skipped. The position stage/update, UpdateGeo/UpdateX
+       (mesh left at X^{n+1}) and the solution update kernels still run; the
+       update kernels then multiply the previous stage's rhs by zero, and
+       rkerr is left meaningless (unused).                                    */
+    const bool skipStage = (rk==Nrk-1);
+
     // Compute the RK stage for mesh movement
     rkPmlStageKernel(NAle,
                      rk,
@@ -514,9 +514,9 @@ void sark4::ALEStep(solver_t& solver,
                      o_rkrhsX,
                      o_rkVX);
 
-
-    // solve the mesh velocities rhs = v_G
-    solver.MoveMesh(o_rkVX, o_rhsX, currentTime);
+    // solve the mesh velocities rhs = v_G; rkC[rk]*_dt is the time span of
+    // this stage (used by a pseudo-time mesh velocity update)
+    if (!skipStage) solver.MoveMesh(o_rkVX, o_rhsX, currentTime, rkC[rk]*_dt);
 
     // Update the positions using SARK coefficients
     rkPmlUpdateKernel(NAle,
@@ -534,31 +534,33 @@ void sark4::ALEStep(solver_t& solver,
     // Update the interpolation nodes
     solver.UpdateX(o_rkVX);
 
-    //compute RK stage
-    // rkq = x_{rk}*q + _dt sum_{i=0}^{rk-1} a_{rk,i}*rhsq_i
-    rkStageKernel(Nelements,
-                  rk,
-                  _dt,
-                  o_rkX,
-                  o_rkA,
-                  o_q,
-                  o_rkrhsq,
-                  o_rkq);
-    if (o_pmlq.has_value()) {
-      rkPmlStageKernel(Npml,
-                      rk,
-                      _dt,
-                      o_pmlrkA,
-                      o_pmlq.value(),
-                      o_rkrhspmlq,
-                      o_rkpmlq);
-    }
+    if (!skipStage) {
+      //compute RK stage
+      // rkq = x_{rk}*q + _dt sum_{i=0}^{rk-1} a_{rk,i}*rhsq_i
+      rkStageKernel(Nelements,
+                    rk,
+                    _dt,
+                    o_rkX,
+                    o_rkA,
+                    o_q,
+                    o_rkrhsq,
+                    o_rkq);
+      if (o_pmlq.has_value()) {
+        rkPmlStageKernel(Npml,
+                        rk,
+                        _dt,
+                        o_pmlrkA,
+                        o_pmlq.value(),
+                        o_rkrhspmlq,
+                        o_rkpmlq);
+      }
 
-    //evaluate ODE rhs = f(q,t)
-    if (o_pmlq.has_value()) {
-      solver.rhsf_pml(o_rkq, o_rkpmlq, o_rhsq, o_rhspmlq, currentTime);
-    } else {
-      solver.rhsf(o_rkq, o_rhsq, currentTime);
+      //evaluate ODE rhs = f(q,t)
+      if (o_pmlq.has_value()) {
+        solver.rhsf_pml(o_rkq, o_rkpmlq, o_rhsq, o_rhspmlq, currentTime);
+      } else {
+        solver.rhsf(o_rkq, o_rhsq, currentTime);
+      }
     }
 
     // update solution using Runge-Kutta

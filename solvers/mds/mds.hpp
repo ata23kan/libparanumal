@@ -134,6 +134,15 @@ public:
   int Solve(linearSolver_t<dfloat>& linearSolver, deviceMemory<dfloat> &o_x, deviceMemory<dfloat> &o_r,
             const dfloat tol, const int MAXIT, const int verbose);
 
+  /* pseudo-time grid velocity: one Jacobi-scaled forward Euler step of
+     dv/ds = D^{-1}(b - A v) on the gathered dofs (no linear solve)           */
+  deviceMemory<dfloat> o_pseudoInvDiag;  // 1/diag(A), gathered (Ndofs)
+  void SetupPseudoTime();
+  void PseudoTimeStep(deviceMemory<dfloat>& o_v, deviceMemory<dfloat>& o_b,
+                      const dfloat omega);
+  // EXPERIMENTAL: one Jacobi-PCG iteration, no norm checks (2 Ax, 2 reductions)
+  void OneIterationPCG(deviceMemory<dfloat>& o_v, deviceMemory<dfloat>& o_b);
+
   void PlotFields(memory<dfloat>& Q, std::string fileName);
   void PlotNewMesh(memory<dfloat>& Qx, memory<dfloat>& Qy, std::string fileName);
   void PlotNewMesh2(memory<dfloat>& Q, std::string fileName);

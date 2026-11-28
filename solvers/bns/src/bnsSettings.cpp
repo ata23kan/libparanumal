@@ -97,6 +97,25 @@ bnsSettings_t::bnsSettings_t(comm_t& _comm):
              "ALE Test Case",
              {"BOX", "PLUNGINGAIRFOIL", "TGV", "CARANGIFORMFISH", "SOLVEMESH"});
 
+  newSetting("MESH VELOCITY METHOD",
+             "LINEARSOLVE",
+             "SOLVEMESH grid velocity: linear solve, or pseudo-time relaxation of the same problem in every RK stage",
+             {"LINEARSOLVE", "PSEUDOTIME", "PCG1"});
+
+  newSetting("PSEUDO TIME JACOBI WEIGHT",
+             "0.6666666666666667",
+             "PSEUDOTIME: Jacobi weight omega = pseudo-time step of v <- v + omega D^{-1}(b - A v); stable for omega*lambda_max(D^{-1}A) < 2");
+
+  newSetting("MOVEMESH TIMING",
+             "FALSE",
+             "Time every MoveMesh call (adds a device sync and a barrier at the start and end of each call)",
+             {"TRUE", "FALSE"});
+
+  newSetting("REPORT FORCES",
+             "FALSE",
+             "Compute and write the wall force history at every Report call",
+             {"TRUE", "FALSE"});
+
   mdsAddSettings(*this, "MDS ");
   parAlmond::AddSettings(*this, "MDS ");
   
@@ -119,6 +138,11 @@ void bnsSettings_t::report() {
     reportSetting("FINAL TIME");
     reportSetting("OUTPUT INTERVAL");
     reportSetting("OUTPUT TO FILE");
+    reportSetting("MESH VELOCITY METHOD");
+    if (compareSetting("MESH VELOCITY METHOD","PSEUDOTIME"))
+      reportSetting("PSEUDO TIME JACOBI WEIGHT");
+    reportSetting("MOVEMESH TIMING");
+    reportSetting("REPORT FORCES");
     reportSetting("OUTPUT FILE NAME");
   }
 }

@@ -54,7 +54,9 @@ public:
   }
 
   //Full meshsolve
-  virtual void MoveMesh(deviceMemory<dfloat>& o_VX, deviceMemory<dfloat>& o_rhsX, const dfloat time) {
+  // stageDt: time span of the calling stage, t_stage - t_n (rkc*dt)
+  virtual void MoveMesh(deviceMemory<dfloat>& o_VX, deviceMemory<dfloat>& o_rhsX,
+                        const dfloat time, const dfloat stageDt) {
     LIBP_FORCE_ABORT("MoveMesh not implemented in this solver");
   }
 

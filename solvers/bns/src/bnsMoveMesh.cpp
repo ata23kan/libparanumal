@@ -25,9 +25,33 @@ SOFTWARE.
 */
 
 #include "bns.hpp"
+#include "timer.hpp"
 #define PI 3.14159265
 
-void bns_t::MoveMesh(deviceMemory<dfloat>& o_Vx, deviceMemory<dfloat>& o_rhsX, const dfloat T){
+/* Skip a mesh-velocity solve whose gathered right-hand side is exactly zero:
+     1 -> compute ||b|| first; if it is 0.0 the solution of the SPD system with
+          homogeneous Dirichlet data is exactly 0 (o_Gv* is already zeroed), so
+          the solver (and its initial-guess update) is not called at all
+     0 -> always call the solver (previous behaviour)                         */
+#define BNS_SKIP_ZERO_RHS_SOLVE 0
+
+static int MdsSolveNeeded(platform_t& platform, comm_t comm,
+                          const dlong N, deviceMemory<dfloat>& o_b){
+#if BNS_SKIP_ZERO_RHS_SOLVE
+  platform.linAlg().InitKernels({"norm2"});
+  return platform.linAlg().norm2(N, o_b, comm) != 0.0;
+#else
+  return 1;
+#endif
+}
+
+void bns_t::MoveMesh(deviceMemory<dfloat>& o_Vx, deviceMemory<dfloat>& o_rhsX,
+                     const dfloat T, const dfloat stageDt){
+
+  // [MOVEMESH TIMING]: sync so that only this call's work is timed
+  timePoint_t moveMeshStart;
+  if (moveMeshTiming)
+    moveMeshStart = GlobalPlatformTime(platform, mesh.comm);
 
   switch(testCase){
 
@@ -168,23 +192,101 @@ void bns_t::MoveMesh(deviceMemory<dfloat>& o_Vx, deviceMemory<dfloat>& o_rhsX, c
 
 
     // Gather - Solve - Scatter
-    mdsSolver.ogsMasked.Gather(o_GrhsVx, o_rhsVx, mdsNfields, ogs::Add, ogs::Trans);
-    mdsSolver.ogsMasked.Gather(o_Gvx, o_vxL, mdsNfields, ogs::Add, ogs::NoTrans);
+    //
+    // NOTE: the solution vectors o_Gv* are NOT gathered from o_v*L any more.
+    // linearSolver_t::Solve() calls ig->FormInitialGuess(o_x, o_rhs) first,
+    // which overwrites the whole vector, so gathering a guess here would be
+    // dead work. We only zero the buffers (reserve() hands back pool memory,
+    // and the halo region is filled by gHalo.Exchange inside mds_t::Operator).
+    const dlong mdsNtot = mdsSolver.Ndofs+mdsSolver.Nhalo;
 
-    if(mdsSolver.deform_laplace){
+    mdsSolver.ogsMasked.Gather(o_GrhsVx, o_rhsVx, mdsNfields, ogs::Add, ogs::Trans);
+    platform.linAlg().set(mdsNtot, (dfloat)0.0, o_Gvx);
+
+    if(mdsSolver.deform_laplace && mdsPseudoTime){
+
+      /* Pseudo-time grid velocity: instead of solving A v = b in every
+         stage, the persistent gathered v of each direction is
+
+           - solved to convergence in the first call (converged start, same
+             linear solver, tolerance and initial guess as LINEARSOLVE), and
+           - afterwards advanced by one Jacobi-scaled forward Euler step
+
+               v <- v + omega D^{-1} (b - A v)
+
+             per call (mds_t::PseudoTimeStep: one operator application, no
+             global reductions), so v tracks the slowly changing solution.
+
+         The step size is omega, set by the spectrum of D^{-1}A rather than by
+         the physical step, so stageDt is not used here and every call
+         (including the first stage, stageDt=0) takes one step. The Dirichlet
+         data enters through the lifting in b (aleRhsKernel) and is written
+         onto the boundary nodes by aleBCKernel below, exactly as for the
+         linear solve. */
+      mdsSolver.ogsMasked.Gather(o_GrhsVy, o_rhsVy, 1, ogs::Add, ogs::Trans);
+      if(mesh.dim==3)
+        mdsSolver.ogsMasked.Gather(o_GrhsVz, o_rhsVz, 1, ogs::Add, ogs::Trans);
+
+      deviceMemory<dfloat> o_Grhs[3] = {o_GrhsVx, o_GrhsVy, o_GrhsVz};
+      deviceMemory<dfloat> o_vL[3]   = {o_vxL, o_vyL, o_vzL};
+
+      solver_max_iter = 0; // stays 0 after the converged start
+
+      for (int d=0;d<mdsNdirs;++d) {
+        deviceMemory<dfloat> o_Gv = o_GvPseudo + d*mdsNtot;
+
+        if (!mdsPseudoStarted) {
+          const int it = mdsSolver.Solve(mdsLinearSolvers[d],
+                                         o_Gv, o_Grhs[d], mdsTOL, maxIter, verbose);
+          solver_max_iter = std::max(solver_max_iter, it);
+        } else if (mdsPcg1) {
+          mdsSolver.OneIterationPCG(o_Gv, o_Grhs[d]);   // EXPERIMENTAL
+        } else {
+          mdsSolver.PseudoTimeStep(o_Gv, o_Grhs[d], mdsPseudoOmega);
+        }
+
+        mdsSolver.ogsMasked.Scatter(o_vL[d], o_Gv, 1, ogs::NoTrans);
+      }
+
+      if (!mdsPseudoStarted && mesh.rank==0)
+        printf("MDS: pseudo-time converged start, %d iterations\n", solver_max_iter);
+      mdsPseudoStarted = 1;
+
+      o_GrhsVx.free(); o_Gvx.free();
+      o_GrhsVy.free(); o_Gvy.free();
+      if(mesh.dim==3){
+        o_GrhsVz.free(); o_Gvz.free();
+      }
+
+    } else if(mdsSolver.deform_laplace){
 
       mdsSolver.ogsMasked.Gather(o_GrhsVy, o_rhsVy, 1, ogs::Add, ogs::Trans);
-      mdsSolver.ogsMasked.Gather(o_Gvy, o_vyL, 1, ogs::Add, ogs::NoTrans);
+      platform.linAlg().set(mdsNtot, (dfloat)0.0, o_Gvy);
       if(mesh.dim==3){
         mdsSolver.ogsMasked.Gather(o_GrhsVz, o_rhsVz, 1, ogs::Add, ogs::Trans);
-        mdsSolver.ogsMasked.Gather(o_Gvz, o_vzL, 1, ogs::Add, ogs::NoTrans);
+        platform.linAlg().set(mdsNtot, (dfloat)0.0, o_Gvz);
       }
 
-      Niter  = mdsSolver.Solve(mdsLinearSolver, o_Gvx, o_GrhsVx, mdsTOL, maxIter, verbose);
-      int Nitery = mdsSolver.Solve(mdsLinearSolver, o_Gvy, o_GrhsVy, mdsTOL, maxIter, verbose);
+      // One solver object (and therefore one initial-guess history) per
+      // coordinate direction.
+      // A skipped solve leaves o_Gv* at zero and counts as 0 iterations.
+      Niter = 0;
+      if (MdsSolveNeeded(platform, comm, mdsSolver.Ndofs, o_GrhsVx))
+        Niter = mdsSolver.Solve(mdsLinearSolvers[0],
+                                o_Gvx, o_GrhsVx, mdsTOL, maxIter, verbose);
+      int Nitery = 0;
+      if (MdsSolveNeeded(platform, comm, mdsSolver.Ndofs, o_GrhsVy))
+        Nitery = mdsSolver.Solve(mdsLinearSolvers[1],
+                                 o_Gvy, o_GrhsVy, mdsTOL, maxIter, verbose);
+      solver_max_iter = std::max(Niter, Nitery);
       if(mesh.dim==3){
-        int Niterz = mdsSolver.Solve(mdsLinearSolver, o_Gvz, o_GrhsVz, mdsTOL, maxIter, verbose);
+        int Niterz = 0;
+        if (MdsSolveNeeded(platform, comm, mdsSolver.Ndofs, o_GrhsVz))
+          Niterz = mdsSolver.Solve(mdsLinearSolvers[2],
+                                   o_Gvz, o_GrhsVz, mdsTOL, maxIter, verbose);
+        solver_max_iter = std::max(solver_max_iter, Niterz);
       }
+
       mdsSolver.ogsMasked.Scatter(o_vxL, o_Gvx, 1, ogs::NoTrans);
       mdsSolver.ogsMasked.Scatter(o_vyL, o_Gvy, 1, ogs::NoTrans);
       o_GrhsVx.free(); o_Gvx.free();
@@ -194,11 +296,18 @@ void bns_t::MoveMesh(deviceMemory<dfloat>& o_Vx, deviceMemory<dfloat>& o_rhsX, c
         o_GrhsVz.free(); o_Gvz.free();
       }
 
+
     } else if(mdsSolver.deform_linElastic){
-      Niter = mdsSolver.Solve(mdsLinearSolver, o_Gvx, o_GrhsVx, mdsTOL, maxIter, verbose);
+
+      Niter = 0;
+      if (MdsSolveNeeded(platform, comm, mdsSolver.Ndofs, o_GrhsVx))
+        Niter = mdsSolver.Solve(mdsLinearSolvers[0],
+                                o_Gvx, o_GrhsVx, mdsTOL, maxIter, verbose);
+      solver_max_iter = Niter;
+
       // printf("Total Number of Iterations: %d\n", Niter);
       mdsSolver.ogsMasked.Scatter(o_vxL, o_Gvx, mdsNfields, ogs::NoTrans);
-      o_GrhsVx.free(); o_Gvx.free();      
+      o_GrhsVx.free(); o_Gvx.free();
     }
 
     aleBCKernel(meshN1.Nelements,
@@ -277,6 +386,11 @@ void bns_t::MoveMesh(deviceMemory<dfloat>& o_Vx, deviceMemory<dfloat>& o_rhsX, c
                          mesh.o_y,
                          mesh.o_z,
                          o_meshVelx,
-                         o_meshVely,  
-                         o_meshVelz);  
+                         o_meshVely,
+                         o_meshVelz);
+
+  if (moveMeshTiming) {
+    moveMeshTime += ElapsedTime(moveMeshStart, GlobalPlatformTime(platform, mesh.comm));
+    moveMeshCalls++;
+  }
 }

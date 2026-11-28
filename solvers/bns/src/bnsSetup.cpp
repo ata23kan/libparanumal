@@ -159,6 +159,9 @@ void bns_t::Setup(platform_t& _platform, mesh_t& _mesh,
 
   //setup linear algebra module
   platform.linAlg().InitKernels({"innerProd"});
+  
+  // Set for mds performance
+  platform.linAlg().InitKernels({"min", "max"});
 
   /*setup trace halo exchange */
   traceHalo = mesh.HaloTraceSetup(Nfields);
@@ -180,6 +183,13 @@ void bns_t::Setup(platform_t& _platform, mesh_t& _mesh,
   mdsBCType[9] = 2;
   mdsBCType[10] = 2; // Stationary wall boundary for flexible rod
 
+  // Initialize timers
+  moveMeshTiming = settings.compareSetting("MOVEMESH TIMING", "TRUE");
+  moveMeshTime = 0.0;
+  moveMeshCalls = 0;
+
+  solver_max_iter = 0;
+  
   // Build low order mesh for deformation
   meshN1 = mesh.SetupNewDegree(1);
   properties_t kernelInfoN1 = meshN1.props;
@@ -206,35 +216,107 @@ void bns_t::Setup(platform_t& _platform, mesh_t& _mesh,
   dlong mdsNLocal = mdsSolver.Ndofs;
   dlong mdsNhalo = mdsSolver.Nhalo;
 
-  if (mdsSettings.compareSetting("LINEAR SOLVER","NBPCG")){
-    mdsLinearSolver.Setup<LinearSolver::nbpcg<dfloat> >(mdsNLocal, mdsNhalo, platform, mdsSettings, comm);
-  } else if (mdsSettings.compareSetting("LINEAR SOLVER","NBFPCG")){
-    mdsLinearSolver.Setup<LinearSolver::nbfpcg<dfloat> >(mdsNLocal, mdsNhalo, platform, mdsSettings, comm);
-  } else if (mdsSettings.compareSetting("LINEAR SOLVER","PCG")){
-    mdsLinearSolver.Setup<LinearSolver::pcg<dfloat> >(mdsNLocal, mdsNhalo, platform, mdsSettings, comm);
-  } else if (mdsSettings.compareSetting("LINEAR SOLVER","PGMRES")){
-    mdsLinearSolver.Setup<LinearSolver::pgmres<dfloat> >(mdsNLocal, mdsNhalo, platform, mdsSettings, comm);
-  } else if (mdsSettings.compareSetting("LINEAR SOLVER","PMINRES")){
-    mdsLinearSolver.Setup<LinearSolver::pminres<dfloat> >(mdsNLocal, mdsNhalo, platform, mdsSettings, comm);
+  /* LAPLACIAN solves one scalar system per coordinate direction;
+     LINEARELASTIC solves one coupled system for all of them.                 */
+  mdsNdirs = mdsSolver.deform_laplace ? mesh.dim : 1;
+
+  mdsLinearSolvers.malloc(mdsNdirs);
+
+  /* Guard: the history-based strategies allocate Ntotal*maxDim on the device in
+     their constructor, and the library default for the dimension is -1.       */
+  const bool mdsHistoryStrategy =
+       mdsSettings.compareSetting("INITIAL GUESS STRATEGY","CLASSIC")
+    || mdsSettings.compareSetting("INITIAL GUESS STRATEGY","QR")
+    || mdsSettings.compareSetting("INITIAL GUESS STRATEGY","EXTRAP");
+  if (mdsHistoryStrategy) {
+    int mdsHistDim = -1;
+    mdsSettings.getSetting("INITIAL GUESS HISTORY SPACE DIMENSION", mdsHistDim);
+    LIBP_ABORT("[MDS INITIAL GUESS HISTORY SPACE DIMENSION] must be >0 when "
+               "[MDS INITIAL GUESS STRATEGY] is CLASSIC, QR or EXTRAP",
+               mdsHistDim < 1);
   }
 
-  //Solver tolerances
-  if (sizeof(dfloat)==sizeof(double)) {
-    mdsTOL = 1.0E-3;
-  } else {
-    mdsTOL = 1.0E-3;
+  for (int n=0;n<mdsNdirs;++n) {
+    linearSolver_t<dfloat>& ls = mdsLinearSolvers[n];
+
+    if (mdsSettings.compareSetting("LINEAR SOLVER","NBPCG")){
+      ls.Setup<LinearSolver::nbpcg<dfloat> >(mdsNLocal, mdsNhalo, platform, mdsSettings, comm);
+    } else if (mdsSettings.compareSetting("LINEAR SOLVER","NBFPCG")){
+      ls.Setup<LinearSolver::nbfpcg<dfloat> >(mdsNLocal, mdsNhalo, platform, mdsSettings, comm);
+    } else if (mdsSettings.compareSetting("LINEAR SOLVER","PCG")){
+      ls.Setup<LinearSolver::pcg<dfloat> >(mdsNLocal, mdsNhalo, platform, mdsSettings, comm);
+    } else if (mdsSettings.compareSetting("LINEAR SOLVER","PGMRES")){
+      ls.Setup<LinearSolver::pgmres<dfloat> >(mdsNLocal, mdsNhalo, platform, mdsSettings, comm);
+    } else if (mdsSettings.compareSetting("LINEAR SOLVER","PMINRES")){
+      ls.Setup<LinearSolver::pminres<dfloat> >(mdsNLocal, mdsNhalo, platform, mdsSettings, comm);
+    } else {
+      LIBP_FORCE_ABORT("Unknown [MDS LINEAR SOLVER] requested");
+    }
+
+    /* Replace the library default (InitialGuess::Zero, installed by Setup)
+       with whatever [MDS INITIAL GUESS STRATEGY] asks for. Each solver object
+       gets its own strategy object, hence its own history. */
+    if (mdsSettings.compareSetting("INITIAL GUESS STRATEGY","ZERO")){
+      ls.SetupInitialGuess<InitialGuess::Zero<dfloat> >(mdsNLocal, platform, mdsSettings, comm);
+    } else if (mdsSettings.compareSetting("INITIAL GUESS STRATEGY","LAST")){
+      ls.SetupInitialGuess<InitialGuess::Last<dfloat> >(mdsNLocal, platform, mdsSettings, comm);
+    } else if (mdsSettings.compareSetting("INITIAL GUESS STRATEGY","CLASSIC")){
+      ls.SetupInitialGuess<InitialGuess::ClassicProjection<dfloat> >(mdsNLocal, platform, mdsSettings, comm);
+    } else if (mdsSettings.compareSetting("INITIAL GUESS STRATEGY","QR")){
+      ls.SetupInitialGuess<InitialGuess::RollingQRProjection<dfloat> >(mdsNLocal, platform, mdsSettings, comm);
+    } else if (mdsSettings.compareSetting("INITIAL GUESS STRATEGY","EXTRAP")){
+      ls.SetupInitialGuess<InitialGuess::Extrap<dfloat> >(mdsNLocal, platform, mdsSettings, comm);
+    } else {
+      LIBP_FORCE_ABORT("Unknown [MDS INITIAL GUESS STRATEGY] requested");
+    }
+  }
+
+  //Solver tolerance
+  mdsSettings.getSetting("SOLVER TOLERANCE", mdsTOL);
+
+  if (mesh.rank==0) {
+    printf("MDS: %d linear solver(s) (one per direction), initial guess ", mdsNdirs);
+    std::string igName;
+    mdsSettings.getSetting("INITIAL GUESS STRATEGY", igName);
+    printf("%s, tol %.3e\n", igName.c_str(), mdsTOL);
+  }
+
+  /* Pseudo-time grid velocity (see bns_t::MoveMesh): one persistent gathered
+     grid velocity per direction, solved to convergence in the first MoveMesh
+     call and then advanced by one Jacobi-scaled forward Euler step (a damped
+     Jacobi sweep of weight omega) in every call. */
+  mdsPseudoTime = settings.compareSetting("MESH VELOCITY METHOD", "PSEUDOTIME");
+  /* EXPERIMENTAL PCG1: same persistent v and converged start, but each call
+     takes one Jacobi-PCG iteration without norm checks instead of the
+     Jacobi step (see mds_t::OneIterationPCG). */
+  mdsPcg1 = settings.compareSetting("MESH VELOCITY METHOD", "PCG1");
+  if (mdsPcg1) mdsPseudoTime = 1;
+  mdsPseudoStarted = 0;
+  mdsPseudoOmega = 0.0;
+  if (mdsPseudoTime) {
+    LIBP_ABORT("[MESH VELOCITY METHOD] PSEUDOTIME requires [MDS DEFORMATION METHOD] LAPLACIAN",
+               !mdsSolver.deform_laplace);
+
+    settings.getSetting("PSEUDO TIME JACOBI WEIGHT", mdsPseudoOmega);
+    LIBP_ABORT("[PSEUDO TIME JACOBI WEIGHT] must be positive", !mdsPcg1 && mdsPseudoOmega <= 0.0);
+
+    mdsSolver.SetupPseudoTime();
+
+    memory<dfloat> zeroV;
+    zeroV.calloc(mdsNdirs*(mdsNLocal+mdsNhalo));
+    o_GvPseudo = platform.malloc<dfloat>(zeroV);
+
+    if (mesh.rank==0) {
+      if (mdsPcg1)
+        printf("MDS: EXPERIMENTAL PCG1 grid velocity, converged start, then one Jacobi-PCG iteration (no norm checks) per stage\n");
+      else
+        printf("MDS: pseudo-time grid velocity, converged start, then one Jacobi step (omega %g) per stage\n", mdsPseudoOmega);
+    }
   }
 
   // Setup ALE velocity
   dlong NlocalAle = mesh.Nelements*mesh.Np;
   dlong NhaloAle = mesh.totalHaloPairs*mesh.Np;
-
-  // printf("Nelements: %d\n", mesh.Nelements);
-  // printf("Nelements N1: %d\n", meshN1.Nelements);
-  // printf("nnonpmlNelements: %d\n", mesh.NnonPmlElements);
-  // printf("nnonpmlNelements N1: %d\n", meshN1.NnonPmlElements);
-  // printf("npmlNelements: %d\n", mesh.NpmlElements);
-  // std::exit(EXIT_SUCCESS);
 
   // mesh velocity at the interpolation nodes
   meshVelx.calloc(NlocalAle+NhaloAle);
@@ -249,6 +331,9 @@ void bns_t::Setup(platform_t& _platform, mesh_t& _mesh,
 
   o_VX  = platform.reserve<dfloat>(meshN1.Np*meshN1.Nelements*mesh.dim);
   o_VX0 = platform.reserve<dfloat>(meshN1.Np*meshN1.Nelements*mesh.dim);
+
+  o_wJ0 = platform.reserve<dfloat>(mesh.Nelements);
+  o_wJ0.copyFrom(mesh.o_wJ, mesh.Nelements, 0, properties_t("async", true));
 
   // compute samples of q at interpolation nodes
   q.malloc(Nlocal+Nhalo);
@@ -422,6 +507,10 @@ void bns_t::Setup(platform_t& _platform, mesh_t& _mesh,
     LIBP_FORCE_ABORT("Requested ALE TEST not found.");
   }
 
+  // Relative Jacobian Kernel
+  fileName = oklFilePrefix + "bnsRelativeJacobian" + suffix + oklFileSuffix;
+  kernelName = "relativeJacobian" + suffix;
+  relativeJacobianKernel = platform.buildKernel(fileName, kernelName, kernelInfo);
 
   fileName = oklFilePrefix + "bnsInterpolateDeformation" + suffix + oklFileSuffix;
   kernelName = "interpolateVelocity" + suffix;
