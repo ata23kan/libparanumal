@@ -1,0 +1,107 @@
+# Free-stream preservation (GCL) test on the plunging-airfoil mesh, laptop GPU.
+# Tag 1 moves as the heaving airfoil for the MESH but imposes the free stream
+# for the FLOW, so the uniform state is exact on any mesh path. Deviations of
+# v (VBAR = 0) and of the vorticity from zero, and of the wall "forces" from
+# their round-off level, measure the discrete GCL error.
+# Header: bnsAleAirfoilGCLLarge2D.h
+# Run from solvers/bns: mkdir -p gclOutput; ./bnsMain ideas/gcl_test/<this rc>
+
+[FORMAT]
+2.0
+
+[DATA FILE]
+ideas/gcl_test/bnsAleAirfoilGCLLarge2D.h
+
+[ALE TEST]
+SOLVEMESH
+
+[MESH VELOCITY METHOD]
+LINEARSOLVELOCAL
+
+[PSEUDO TIME JACOBI WEIGHT]
+0.5
+
+[MESH FILE]
+mesh/plunging_airfoil_mid.msh
+
+[MESH DIMENSION]
+2
+
+[ELEMENT TYPE] # number of edges
+3
+
+[POLYNOMIAL DEGREE]
+3
+
+[THREAD MODEL]
+CUDA
+
+[PLATFORM NUMBER]
+0
+
+[DEVICE NUMBER]
+0
+
+[VISCOSITY]
+0.0001081081
+
+[SPEED OF SOUND]
+1.0
+
+[CFL NUMBER]
+0.3
+
+[PML PROFILE ORDER]
+4
+
+[PML SIGMAX MAX]
+50
+
+[PML SIGMAY MAX]
+50
+
+[PML INTEGRATION]
+COLLOCATION
+
+[TIME INTEGRATOR]
+SARK4
+
+[START TIME]
+0
+
+# one heave period (2 pi/0.575 = 10.93)
+[FINAL TIME]
+11
+
+[OUTPUT INTERVAL]
+1
+
+[OUTPUT TO FILE]
+TRUE
+
+[MOVEMESH TIMING]
+FALSE
+
+[REPORT FORCES]
+TRUE
+
+[OUTPUT FILE NAME]
+gclOutput/GclLargeLinearSolveLocal
+
+[MDS LINEAR SOLVER]
+PCG
+
+[MDS LINEAR SOLVER STOPPING CRITERION]
+ABS/REL-RHS-2NORM
+
+[MDS SOLVER TOLERANCE]
+1.0e-3
+
+[MDS INITIAL GUESS STRATEGY]
+LAST
+
+[MDS DEFORMATION METHOD]
+LAPLACIAN
+
+[MDS PRECONDITIONER]
+JACOBI

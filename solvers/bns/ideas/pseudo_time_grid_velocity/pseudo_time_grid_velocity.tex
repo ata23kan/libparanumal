@@ -1,0 +1,530 @@
+% ---------------------------------------------------------------------------
+% Ideas for discussion: replacing the per-stage grid-velocity linear solve by
+% one pseudo-time step of the same elliptic problem. Galerkin form, the role
+% of the mass matrix, implementation and first measurements.
+% Standalone document, independent of any manuscript.
+% One paragraph per line (Overleaf). Build: pdflatex x2.
+% ---------------------------------------------------------------------------
+\documentclass[11pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{enumitem}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+\usepackage{xcolor}
+
+\newcommand{\bx}{\mathbf{x}}
+\newcommand{\bv}{\mathbf{v}}
+\newcommand{\bb}{\mathbf{b}}
+\newcommand{\br}{\mathbf{r}}
+\newcommand{\bz}{\mathbf{z}}
+\newcommand{\Jmin}{\mathcal{J}_{\min}}
+\newcommand{\todo}[1]{\textcolor{red!70!black}{[#1]}}
+\newcommand{\heur}{\textsuperscript{\textcolor{orange!80!black}{\,(h)}}}
+
+\title{A pseudo-time grid velocity\\[4pt]\large One operator application per stage instead of a linear solve}
+\author{}
+\date{November 18, 2026; updated November 26, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+The grid velocity of the moving-boundary Galerkin--Boltzmann solver is the solution of a stiffness-weighted Laplace problem, solved with a preconditioned conjugate-gradient method in every Runge--Kutta stage. Once the solver is warm, each solve takes a single iteration, yet it still costs two operator applications and several global reductions with host synchronisations. This note replaces the solve by one explicit step of a pseudo-time problem whose steady state is the same elliptic problem, $\bv \leftarrow \bv + \omega D^{-1}(\bb - A\bv)$, with $D=\mathrm{diag}(A)$. The note first explains why this step has no visible mass matrix although it comes from a Galerkin discretisation: the residual $\bb-A\bv$ is a weak (integrated) quantity and must be mapped back to nodal values by the inverse of some symmetric positive definite matrix, whose choice does not change the steady state. The lumped mass matrix with a node-wise pseudo-time step $\Delta s_i \sim h_i^2/\gamma_i$ is, up to a constant, the Jacobi scaling $D^{-1}$ used here. Started from one converged solve, the step tracks the reference grid velocity on a flexible-rod test more closely than the loose linear solve, and on one laptop GPU it shortens the mesh-velocity call by a third with no host synchronisation. A conjugate-gradient iteration without norm checks is no cheaper than the existing solve, because its step length needs a second operator application and two reductions. On MareNostrum 5, in the extreme rod case with $\omega=1$, the step matched the minimum relative Jacobian of the linear solve until $t\approx7$ and then produced negative Jacobians, while the linear solve completed the run; the most likely cause is that the fixed scaling, built on the initial mesh, loses stability as the mesh deforms. With $\omega=1/2$ the run completed with nearly the same minimum relative Jacobian ($0.6224$ against $0.6220$) and a 30\% shorter time loop. The remaining cost was communication: with the vectors in gathered form, one call makes eight gather--scatter exchanges on several ranks. Element-local variants of both methods keep the grid velocity in the element storage, which needs one exchange per operator application, and the local linear solve treats both directions in one iteration. On four MareNostrum~5 GPUs the time loop then takes $88.5$\,s with the local linear solve and $59.5$\,s with the local pseudo-time step, against $158.3$\,s for the original solve; the mesh-velocity call drops from about two thirds of the loop to about $13\%$, and the flow solver, unchanged at about $52$\,s, is again the dominant cost. On a plunging NACA0012 airfoil at $\mathrm{Re}\approx925$, run for nine heave periods on four GPUs, the local pseudo-time step shortens the time loop by a factor $1.64$ against the local linear solve; its lift and drag differ from those of a tightly converged reference by $4\times10^{-5}$ of the lift amplitude (the production solve: $1.4\times10^{-5}$), with no measurable phase lag, and this difference halves with the time step, as the lag model predicts. It is $1.5\%$ (lift) and $0.4\%$ (drag) of the change of the forces from P3 to P4. The last section compares the method with the damped-wave grid motion of Leprevost, Faucher and Puscas, and argues that a second-order (momentum) step with a scaling that is stable on any mesh, recomputed on the current geometry, is the next version. A short section places the smoothed-fluid-velocity mesh motion of Busto, Dumbser and R\'io-Mart\'in in the same family: one implicit Euler step of a heat equation for the mesh velocity, which still needs a linear solve. Estimates marked \heur\ are heuristics.
+\end{abstract}
+
+\section{Motivation}
+\label{sec:motivation}
+
+For the \texttt{LAPLACIAN} deformation method each component $u$ of the grid velocity solves
+\begin{equation}
+-\nabla\cdot\big(\gamma(\bx)\,\nabla u\big) = 0 \quad\text{in } \Omega, \qquad u = g \text{ on } \Gamma_D, \qquad \gamma\,\partial_n u = 0 \text{ on } \Gamma_N,
+\label{eq:strong}
+\end{equation}
+where $g$ is the prescribed velocity of the moving and stationary boundaries and $\gamma$ is the element-wise stiffness. With continuous linear elements on the companion mesh this gives, per direction, the system $A\bv=\bb$ on the interior (masked) degrees of freedom. The current code solves it in every \texttt{MoveMesh} call, i.e.\ in every Runge--Kutta stage, by Jacobi-preconditioned CG started from the previous solution (initial guess \texttt{LAST}).
+
+The grid velocity changes little from one stage to the next, so after the first solve the stopping test is met after one iteration. That iteration is still expensive in a latency-bound setting: it needs two operator applications (the initial residual and $A\mathbf{p}$), and the initial-residual norm, the step length and the updated-residual norm are global reductions, each followed by a device--host synchronisation and, in parallel, an \texttt{MPI\_Allreduce}. The aim here is the minimum: one operator application and one vector update per direction and stage, with no reduction.
+
+\section{The Galerkin pseudo-time problem}
+\label{sec:galerkin}
+
+\subsection{Pseudo-time equation}
+
+Add a pseudo-time $s$ to \eqref{eq:strong} and consider the parabolic problem
+\begin{equation}
+\partial_s u - \nabla\cdot(\gamma\nabla u) = 0, \qquad u=g \text{ on } \Gamma_D, \qquad \gamma\,\partial_n u = 0 \text{ on } \Gamma_N ,
+\label{eq:parabolic}
+\end{equation}
+whose steady state is the solution of \eqref{eq:strong}. Multiplying by a test function $\phi_i$ that vanishes on $\Gamma_D$, integrating by parts and writing $u_h = \sum_j v_j\phi_j + g_h$ gives, for every interior node $i$,
+\begin{equation}
+\int_\Omega \partial_s u_h\,\phi_i\,d\Omega + \int_\Omega \gamma\,\nabla u_h\cdot\nabla\phi_i\,d\Omega = 0 ,
+\end{equation}
+that is,
+\begin{equation}
+M\,\frac{d\bv}{ds} = \bb - A\bv, \qquad M_{ij} = \int_\Omega \phi_i\phi_j\,d\Omega, \qquad A_{ij} = \int_\Omega \gamma\,\nabla\phi_i\cdot\nabla\phi_j\,d\Omega, \qquad b_i = -\int_\Omega \gamma\,\nabla g_h\cdot\nabla\phi_i\,d\Omega ,
+\label{eq:semidiscrete}
+\end{equation}
+assuming a boundary velocity that does not change in pseudo-time. Forward Euler with step $\Delta s$ gives
+\begin{equation}
+\bv \leftarrow \bv + \Delta s\,M^{-1}(\bb - A\bv).
+\label{eq:FEmass}
+\end{equation}
+The implemented step has $\omega D^{-1}$ in place of $\Delta s\,M^{-1}$. The rest of this section explains why that is a consistent choice and not a missing mass matrix.
+
+\subsection{The test functions are already in the operator}
+
+The operator kernel (\texttt{mdsAxLaplacianTri2D.okl}) is written element by element, in the storage layout of the DG solver, but the operator is continuous Galerkin. The kernel computes, for every element $K$, the local action $\sum_j \int_K \gamma_K\,\nabla\phi_j\cdot\nabla\phi_i\,v_j$, and the masked gather (\texttt{ogsMasked}) then sums the contributions of all elements that share node $i$. The sum over the elements in the support of $\phi_i$ is the integral against the test function, so the output of \texttt{mds\_t::Operator} is the weak form
+\begin{equation}
+(A\bv)_i = \int_\Omega \gamma\,\nabla u_h\cdot\nabla\phi_i\,d\Omega \qquad (g=0),
+\end{equation}
+and the right-hand side kernel \texttt{aleRhsLaplace} gives $\bb$ in the same form. Both are integrated quantities.
+
+\subsection{Why some matrix is needed}
+
+The two terms of $\bb - A\bv$ are integrals against test functions: the residual is a dual vector, one functional value per test function. The unknown $\bv$ is a vector of nodal values. Adding one to the other is only meaningful after a map from the dual to the primal space, i.e.\ the inverse of a symmetric positive definite matrix $P$:
+\begin{equation}
+P\,\frac{d\bv}{ds} = \bb - A\bv \qquad\Longrightarrow\qquad \bv \leftarrow \bv + \Delta s\,P^{-1}(\bb - A\bv).
+\label{eq:Pstep}
+\end{equation}
+The mass matrix $M$ is the choice that makes \eqref{eq:Pstep} a discretisation of the physical diffusion \eqref{eq:parabolic}. But pseudo-time has no physical meaning here, and every symmetric positive definite $P$ gives the same steady state $A\bv=\bb$. The choice of $P$ is a choice of preconditioner, and \eqref{eq:Pstep} is preconditioned Richardson iteration.
+
+This also explains the first attempt at an explicit step, which used $P=I$ and $\Delta s$ equal to the Runge--Kutta stage increment $c_k\Delta t$. That step adds an integrated residual to nodal values with an arbitrary scale. With $\Delta s \approx 10^{-3}$, against a CG step length of about $0.6$, the interior hardly relaxed, and the minimum relative Jacobian dropped to $0.18$.
+
+\subsection{\texorpdfstring{Choices of $P$}{Choices of P}}
+
+Table~\ref{tab:P} lists the candidates. The stable step follows from $\Delta s\,\lambda_{\max}(P^{-1}A) < 2$.
+
+\begin{table}[h]
+\centering
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{>{\raggedright}p{3.6cm} >{\raggedright}p{5.4cm} >{\raggedright\arraybackslash}p{5.0cm}}
+\toprule
+$P$ & cost of applying $P^{-1}$ & stable pseudo-time step \\
+\midrule
+$M$ (consistent mass) & a global linear solve: $\phi_i$ spans several elements, so $M$ is not block-diagonal & $\Delta s \sim h_{\min}^2/\gamma_{\max}$ \\
+$M_L$ (lumped mass) & diagonal & $\Delta s \sim h_{\min}^2/\gamma_{\max}$, one value for the whole mesh \\
+$D=\mathrm{diag}(A)$ (Jacobi) & diagonal & $\omega = O(1)$, independent of $h$ and $\gamma$ \\
+$A$ & the linear solve itself & $\Delta s = 1$ converges in one step \\
+\bottomrule
+\end{tabular}
+\caption{Candidates for the matrix $P$ in the pseudo-time step \eqref{eq:Pstep}. All give the steady state $A\bv=\bb$.}
+\label{tab:P}
+\end{table}
+
+\paragraph{Consistent mass.} Inverting $M$ needs a linear solve, which brings back exactly what the pseudo-time step is meant to remove. The intuition that an explicit step inverts a mass matrix cheaply comes from DG, where $M$ is block-diagonal and each block is inverted on its element, as in the right-hand side of the flow solver. The grid-velocity operator only shares the element-wise storage of DG; after the gather its unknowns are continuous across elements and $M$ couples neighbouring elements.
+
+\paragraph{Lumped mass.} Row-sum lumping makes $M$ diagonal and the step cheap, and it is the natural explicit discretisation of \eqref{eq:parabolic}. Its drawback is the single pseudo-time step: $\lambda_{\max}(M_L^{-1}A) \sim \gamma/h^2$, so the smallest and stiffest element, next to the moving wall where $\gamma$ is large, sets $\Delta s$ for the whole mesh, and large elements far from the wall barely move.
+
+\paragraph{Jacobi.} For linear elements, $\nabla\phi_i$ scales like $1/h$ and the element areas like $h^2$ (in 2D), so
+\begin{equation}
+A_{ii} = \sum_{K\ni i} \gamma_K\,|\nabla\phi_i|_K^2\,|K| \;\sim\; \frac{\gamma_i}{h_i^2}\,(M_L)_{ii} ,
+\end{equation}
+and therefore
+\begin{equation}
+\omega\,D^{-1} = \mathrm{diag}(\Delta s_i)\,M_L^{-1}, \qquad \Delta s_i = \omega\,\frac{(M_L)_{ii}}{A_{ii}} \sim \omega\,\frac{h_i^2}{\gamma_i}.
+\label{eq:localdt}
+\end{equation}
+The Jacobi step is therefore the lumped-mass Galerkin step in which every node takes its own largest stable pseudo-time step, a technique called local time stepping in steady-state CFD. It removes the dependence of the step on $h$ and $\gamma$ and leaves the steady state unchanged. The method section of a paper can state it either way: $M_L\,\dot\bv = \bb - A\bv$ with local step $\Delta s_i = \omega (M_L)_{ii}/A_{ii}$, or $\bv \leftarrow \bv + \omega D^{-1}(\bb-A\bv)$. The two are algebraically identical.
+
+\subsection{Stability and the slow modes}
+
+The Jacobi step is stable when $\omega\,\lambda_{\max}(D^{-1}A) < 2$. If $A$ is an M-matrix with zero row sums at interior nodes, which holds for P1 elements without obtuse angles, Gershgorin's theorem gives $\lambda_{\max}(D^{-1}A)\le 2$, so $\omega\le 1$ is stable.\heur\ The mesh is not guaranteed to satisfy this, so the default is the damped value $\omega=2/3$. Two effects can break the bound during a run. First, $D$ is built once, on the initial mesh, while $A$ is applied on the current one, so the relevant quantity is $\lambda_{\max}(D_0^{-1}A(t))$, which changes as the elements deform. Second, strongly sheared triangles have obtuse angles, which give positive off-diagonal entries and remove the M-matrix property. The value $\omega=1$ was stable in the short local tests below ($T\le1$), but not in a long run with strong deformation (Section~\ref{sec:mn5}).
+
+A scaling that is stable on any mesh is the $\ell_1$ (Gershgorin) diagonal
+\begin{equation}
+d_i = \sum_{K\ni i}\sum_j \big|a^K_{ij}\big| \;\ge\; \sum_j |a_{ij}| ,
+\label{eq:l1}
+\end{equation}
+summed over the element matrices $a^K$. Gershgorin's theorem gives $\lambda_{\max}(D^{-1}A)\le1$ for this $D$, whatever the element shapes, so every $\omega<2$ is stable. It is computed element by element, with one gather, so it can be rebuilt on the current geometry every stage or every step without a reduction. On well-shaped meshes $d_i\approx 2A_{ii}$, so the effective step is about half that of plain Jacobi at the same $\omega$. The same row sums were used for the stable step of the relaxations in the two-dimensional toy problems of the companion note \texttt{explicit\_grid\_velocity}.
+
+Jacobi does not change the slow decay of the smooth modes: $\lambda_{\min}(D^{-1}A) \sim (h/L)^2$, as for $M_L$, so a smooth error component decays by a factor $1-\omega\lambda_{\min}$ per step. The step is therefore a tracking method, not a solver. It starts from a converged solution, and the exact solution then changes only by a small amount per stage, mostly through the boundary data. Each step removes the high-frequency part of that change almost at once; the smooth part lags. Two observations limit the effect of the lag:
+\begin{itemize}[nosep]
+\item the boundary values are always exact, because the boundary nodes are overwritten with $g$ after every step, so the wall moves as prescribed;
+\item in ALE the interior grid velocity is a free choice, constrained only by the boundary velocity and by valid elements; the lag changes the interior mesh path, not the consistency of the flow solver.
+\end{itemize}
+A multigrid cycle as $P^{-1}$ would remove most of the lag, at the cost of more than one operator application.
+
+\subsection{Boundary conditions}
+
+The Dirichlet nodes are masked out of the gathered vector, so $\bv$ holds the interior unknowns only, and the boundary data enter through the lifting $\bb = -A_{IB}\,\mathbf{g}$ assembled by \texttt{aleRhsLaplace}. After the step, $\bv$ is scattered to the element-local storage and \texttt{aleBCLaplace} writes $g$ on the boundary nodes, exactly as after the linear solve. The homogeneous Neumann condition on $\Gamma_N$ is natural and needs nothing.
+
+\section{Implementation}
+\label{sec:implementation}
+
+The option is selected with \texttt{[MESH VELOCITY METHOD] PSEUDOTIME} and requires the \texttt{LAPLACIAN} deformation method; \texttt{LINEARSOLVE} (default) keeps the current solve. The weight is \texttt{[PSEUDO TIME JACOBI WEIGHT]}, default $2/3$.
+
+\begin{itemize}[nosep]\sloppy
+\item \texttt{mds\_t::SetupPseudoTime} (\texttt{mdsPseudoTimeStep.cpp}) builds $D^{-1}$ once from \texttt{BuildOperatorDiagonal}, i.e.\ on the initial mesh. The operator uses the current geometric factors, so $D$ is a fixed approximation of $\mathrm{diag}(A)$, as for the Jacobi preconditioner.
+\item \texttt{mds\_t::PseudoTimeStep} applies the step: one \texttt{Operator} call, one \texttt{axpy} for $\br=\bb-A\bv$ and one \texttt{amxpy}\linebreak[3] for $\bv \leftarrow \bv + \omega D^{-1}\br$. There is no reduction.
+\item \texttt{bns\_t::MoveMesh} keeps one gathered vector per direction (\texttt{o\_GvPseudo}) between calls. The first call solves $A\bv=\bb$ to the solver tolerance (the converged start, 191 iterations in the rod test); every later call, in every stage, takes one step per direction.
+\end{itemize}
+
+The converged start matters as much as the scaling. Started from $\bv=0$, the smooth part of the solution is never reached in the number of steps a simulation provides.
+
+\subsection{Element-local variants}
+\label{sec:local}
+
+In the gathered form above, every call on several ranks makes eight gather--scatter exchanges: two gathers of the right-hand side, a halo exchange and a gather inside each of the two \texttt{Operator} calls, and two scatters. Each exchange calls \texttt{device.finish()} before its MPI messages, so each one is a synchronisation even without a reduction. Two further options keep the grid velocity in the element-local storage of the companion mesh (one value per element node, as in the DG layout) and assemble only the residual.
+
+\begin{itemize}[nosep]\sloppy
+\item \texttt{[MESH VELOCITY METHOD] PSEUDOTIMELOCAL} (\texttt{bns\_t::MoveMeshPseudoLocal}, \texttt{bnsAlePseudoLocalTri2D.okl}). One kernel writes $g$ onto the Dirichlet nodes of the local copy and computes the element residuals $-A_K\bv_K$ for both directions; with $g$ on those nodes, the lifting $\bb$ is included. One masked gather--scatter (\texttt{ogs::Add}, \texttt{ogs::Sym}) of the two directions gives the assembled residual $\bb-A\bv$ at every copy of every node. The update kernel applies $\bv\leftarrow\bv+\omega D^{-1}\br$ at the unmasked nodes and writes the result into the flow solver's storage. Every copy of a node receives the same residual and the same $D^{-1}$, so the copies stay equal and the field stays continuous without a separate scatter. The first call is the converged solve of \texttt{PSEUDOTIME}, copied into the local storage. The step is the same as that of \texttt{PSEUDOTIME}; only the storage and the number of exchanges, one per call, differ.
+\item \texttt{[MESH VELOCITY METHOD] LINEARSOLVELOCAL} (\texttt{bns\_t::MoveMeshLinearLocal}, \texttt{bnsAleLinearLocalTri2D.okl}). The same storage, with the Jacobi-preconditioned CG of \texttt{LINEARSOLVE}: initial guess \texttt{LAST}, preconditioner applied in single precision, the same tolerance and stopping criteria. Each direction keeps its own $\alpha$, $\beta$ and stopping test, and a converged direction takes $\alpha=0$ while the other continues, so the iterates are those of two separate solves. The directions share every exchange: at the start, one gather--scatter of the residual and the lifting and one reduction of the four norms $\|\br_x\|,\|\br_y\|,\|\bb_x\|,\|\bb_y\|$; per iteration, one gather--scatter of $A\mathbf p$ and three reductions ($\br^T\bz$, $\mathbf p^TA\mathbf p$, $\br^T\br$), each carrying both directions. Inner products in the local storage are weighted by the inverse multiplicity of each node, so that every unknown counts once. This is the fair partner of \texttt{PSEUDOTIMELOCAL}: the same storage, the same number of directions per exchange, and the converged solve instead of one step.
+\end{itemize}
+
+The gather--scatter of several fields expects them interleaved per node ([element][node][field]), while the flow solver stores them per field ([element][field][node]); the local vectors are kept in the interleaved layout, and the update kernels convert when they write the flow solver's input. Both options are restricted to two dimensions and the \texttt{LAPLACIAN} method; \texttt{LINEARSOLVELOCAL} also to the PCG solver with Jacobi or no preconditioner. The global \texttt{LINEARSOLVE} and \texttt{PSEUDOTIME} are unchanged.
+
+With \texttt{[MOVEMESH TIMING] TRUE} each \texttt{MoveMesh} call is timed between a device synchronisation and an MPI barrier at its entry and exit; the solver reports the total, the number of calls and the share of the time loop. The time loop itself is always timed.
+
+\section{One CG iteration without norm checks}
+\label{sec:pcg1}
+
+A natural middle ground is one iteration of Jacobi-preconditioned CG from the previous solution, without the stopping test:
+\begin{equation}
+\br = \bb - A\bv, \qquad \bz = D^{-1}\br, \qquad \alpha = \frac{\br^T\bz}{\bz^T A\bz}, \qquad \bv \leftarrow \bv + \alpha\bz .
+\end{equation}
+This is preconditioned steepest descent. Dropping the norm checks removes only the initial and final residual norms; the step length $\alpha$ still needs the second operator application $A\bz$ and the two reductions $\br^T\bz$ and $\bz^TA\bz$. Fixing $\alpha=\omega$ removes both, and the iteration becomes the Jacobi step of Section~\ref{sec:galerkin}. The variant was implemented for measurement only, as \texttt{[MESH VELOCITY METHOD] PCG1} (\texttt{mds\_t::OneIterationPCG}), with the same converged start.
+
+\section{Measurements}
+\label{sec:results}
+
+All runs used polynomial degree $N=3$ for the flow, SARK4 time integration and the flexible-rod case with PML. The first three subsections used one NVIDIA RTX A1000 laptop GPU. In this setting \texttt{MoveMesh} is about 7\% of a time step, so whole-run times show little of the difference; the per-call measurements are the relevant ones. Sections~\ref{sec:mn5} and \ref{sec:mn5b} report the runs on MareNostrum~5, where the call is latency-bound and a large share of the time loop.
+
+\subsection{Accuracy}
+
+Coarse rod mesh (21{,}104 triangles), mild deformation, final time $T=1$. The reference solves the grid velocity with unpreconditioned CG to tolerance $10^{-8}$; \texttt{LINEARSOLVE} is the production setting, tolerance $10^{-3}$ with initial guess \texttt{LAST}.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lccc}
+\toprule
+method & $\Jmin$ at $T=1$ & difference from reference & flow-norm difference \\
+\midrule
+reference (tol $10^{-8}$) & 0.965245 & -- & -- \\
+\texttt{LINEARSOLVE} (tol $10^{-3}$) & 0.956021 & $-9.2\times10^{-3}$ & $4.8\times10^{-10}$ \\
+\texttt{PSEUDOTIME}, $\omega=2/3$ & 0.965612 & $+3.7\times10^{-4}$ & $3\times10^{-11}$ \\
+\texttt{PSEUDOTIME}, $\omega=1$ & 0.965485 & $+2.4\times10^{-4}$ & $3\times10^{-11}$ \\
+\texttt{PCG1} & 0.965440 & $+2.0\times10^{-4}$ & $3\times10^{-11}$ \\
+\bottomrule
+\end{tabular}
+\caption{Minimum relative Jacobian and difference of the flow norm from the reference.}
+\label{tab:accuracy}
+\end{table}
+
+The pseudo-time step tracks the reference more closely than the loose linear solve. The loose solve stops as soon as the residual is below the absolute floor of the stopping test, and that floor lets its error accumulate; the pseudo-time step relaxes the residual a little in every stage and never stops.
+
+\subsection{Cost}
+
+Fine rod mesh (89{,}963 triangles), extreme deformation. Per-call values are medians over the \texttt{MoveMesh} calls of an Nsight Systems profile ($T=0.02$); \emph{span} is the time from the first to the last kernel of the call, \emph{busy} the summed kernel time, and \emph{host syncs} the device-to-host copies, i.e.\ the reductions.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lccccc}
+\toprule
+method & span ($\mu$s) & busy ($\mu$s) & idle ($\mu$s) & kernels & host syncs \\
+\midrule
+\texttt{LINEARSOLVE} (Jacobi PCG, \texttt{LAST}) & 1295 & 954 & 340 & 35 & 5 \\
+\texttt{PCG1} & 1328 & 1051 & 277 & 33 & 4 \\
+\texttt{PSEUDOTIME}, $\omega=1$ & 874 & 748 & 125 & 18 & 0 \\
+\bottomrule
+\end{tabular}
+\caption{Cost of one \texttt{MoveMesh} call.}
+\label{tab:cost}
+\end{table}
+
+Whole runs ($T=0.1$, 392 steps, two repetitions each) took 35.1 and 34.7\,s for \texttt{LINEARSOLVE}, 34.8 and 34.6\,s for \texttt{PCG1}, and 33.8 and 34.1\,s for \texttt{PSEUDOTIME}.
+
+\texttt{PCG1} is no cheaper than the full solve: it removes one synchronisation but applies the operator twice in both directions. In the rod case the $x$-component of the boundary data is zero, and the full solve exits after one operator application and one norm, which is why \texttt{PCG1} even has the larger busy time. The pseudo-time step halves the number of kernels and removes every host synchronisation, and the call is a third shorter. On MareNostrum 5 each synchronisation is also an \texttt{MPI\_Allreduce}, so the relative gain is expected to be larger.\heur
+
+About 0.5\,ms of the remaining 0.75\,ms busy time is common to all methods and is not the solve: the right-hand side lifting \texttt{aleRhsLaplace} (166\,$\mu$s, over all elements although only elements touching $\Gamma_D$ contribute), the velocity interpolation to the flow mesh (117\,$\mu$s), \texttt{aleBCLaplace} (63\,$\mu$s) and the gathers and scatters (about 33\,$\mu$s each).
+
+\subsection{Element-local variants on one GPU}
+\label{sec:localcost}
+
+Fine rod mesh, extreme deformation, $T=0.05$, \texttt{[MOVEMESH TIMING] TRUE}. Both local variants reproduce their global counterparts: \texttt{PSEUDOTIMELOCAL} gives the minimum relative Jacobian of \texttt{PSEUDOTIME} to 13 digits, and \texttt{LINEARSOLVELOCAL} takes the same number of iterations as \texttt{LINEARSOLVE} in every call, with $\Jmin$ within $1.3\times10^{-11}$. Table~\ref{tab:localcost} gives the time per call; the two-rank runs share the one GPU, so they show the cost of the exchanges rather than a speed-up.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lcccc}
+\toprule
+ranks & \texttt{LINEARSOLVE} & \texttt{LINEARSOLVELOCAL} & \texttt{PSEUDOTIME} & \texttt{PSEUDOTIMELOCAL} \\
+\midrule
+1 & 1.61 & 1.93 & 1.21 & 0.75 \\
+2 (one GPU) & 5.56 & 3.50 & 3.69 & 1.36 \\
+\bottomrule
+\end{tabular}
+\caption{Time per \texttt{MoveMesh} call in ms on the laptop GPU, synchronised at entry and exit.}
+\label{tab:localcost}
+\end{table}
+
+On one rank the local linear solve is slower than the global one. The local storage of the linear companion mesh holds about six times as many values as the gathered vector (about 270{,}000 element nodes for about 45{,}000 vertices), and every vector operation of CG moves six times as much data; on the laptop GPU these operations are bandwidth-bound (in a profile, 174\,$\mu$s for the update kernel and 293\,$\mu$s for the gather--scatter per call). The pseudo-time step has a single vector update per call and is hardly affected. With exchanges, the local forms win in both cases.
+
+\subsection{Long run on MareNostrum 5: loss of stability}
+\label{sec:mn5}
+
+\begin{sloppypar}The A/B comparison was run on MareNostrum 5 with the rc files \texttt{setupMdsExtremeLinearSolveMN5Tri2D.rc} and \texttt{setupMdsExtremePseudoTimeMN5Tri2D.rc}: fine rod mesh, extreme deformation, final time $T=10$, Jacobi PCG with \texttt{LAST}, tolerance $10^{-3}$ and the \texttt{ABS/REL-RHS-2NORM} criterion for the linear solve, and $\omega=1$ for the pseudo-time step. Until $t\approx7$ the minimum relative Jacobian of the pseudo-time run was the same as that of the linear solve, $0.722$. After $t\approx7$ the pseudo-time run produced negative Jacobians; the linear solve completed the run.\end{sloppypar}
+
+An abrupt failure after a long stretch of agreement points to an instability rather than to the lag of the smooth modes, which would have pulled $\Jmin$ away from the linear solve gradually\heur. The fixed $D_0$ and the growing distortion near the rod are the candidates of Section~\ref{sec:galerkin}. The linear solve is immune because the conjugate-gradient step length adapts to the current operator. With $\omega=1/2$ the same run completes (Section~\ref{sec:mn5b}), which supports the instability explanation: halving $\omega$ doubles the margin in $\omega\lambda_{\max}<2$ but slows the decay of the lag. Not yet checked: the history of $\Jmin$ between $t=6$ and $t=8$ of the failed run, and the largest $\omega$ that completes.
+
+\subsection{MareNostrum 5 with \texorpdfstring{$\omega=1/2$}{omega=1/2}: timings}
+\label{sec:mn5b}
+
+Same case and settings as Section~\ref{sec:mn5} (fine rod mesh, extreme deformation, $T=10$, 39{,}284 time steps and 157{,}540 \texttt{MoveMesh} calls), four ranks with one H100 GPU each, $\omega=1/2$ for both pseudo-time variants. With \emph{X} one of \texttt{LinearSolve}, \texttt{LinearSolveLocal}, \texttt{PseudoTime} and \texttt{PseudoTimeLocal}, the rc files are \texttt{setupMdsExtreme\emph{X}MN5Tri2D.rc}. Every method was run twice: with \texttt{[MOVEMESH TIMING] FALSE} for the time loop, and with \texttt{TRUE} for the \texttt{MoveMesh} share. The synchronisations of the timer add 4 to 7.5\,s to the loop. The \emph{flow} column is the timed loop minus the timed \texttt{MoveMesh} total, i.e.\ everything outside the grid velocity; the \emph{unsynchronised} \texttt{MoveMesh} time is estimated as the untimed loop minus the mean flow time, 51.7\,s.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lcccccc}
+\toprule
+ & loop (s) & \multicolumn{2}{c}{\texttt{MoveMesh}, timed} & flow (s) & \texttt{MoveMesh}, est. & $\Jmin$ \\
+method & untimed & total (s), share & per call (ms) & & untimed (s), share & \\
+\midrule
+\texttt{LINEARSOLVE} & 158.3 & 113.3, 68\% & 0.719 & 52.4 & 107, 67\% & 0.621970 \\
+\texttt{LINEARSOLVELOCAL} & 88.5 & 41.2, 44\% & 0.261 & 51.9 & 37, 42\% & 0.621970 \\
+\texttt{PSEUDOTIME} & 111.4 & 65.2, 56\% & 0.414 & 51.8 & 60, 54\% & 0.622384 \\
+\texttt{PSEUDOTIMELOCAL} & 59.5 & 12.8, 20\% & 0.081 & 50.9 & 8, 13\% & 0.622384 \\
+\bottomrule
+\end{tabular}
+\caption{MareNostrum 5, four H100 GPUs, extreme rod case to $T=10$. Shares are of the corresponding time loop.}
+\label{tab:mn5}
+\end{table}
+
+The flow time is the same in all four runs, so the loops differ only in the grid velocity, and the comparisons are direct:
+\begin{itemize}[nosep]
+\item \emph{storage and combined directions, linear solve:} \texttt{LINEARSOLVE} $\to$ \texttt{LINEARSOLVELOCAL}, loop $1.79\times$ shorter, call $2.75\times$ shorter;
+\item \emph{storage, pseudo-time:} \texttt{PSEUDOTIME} $\to$ \texttt{PSEUDOTIMELOCAL}, loop $1.87\times$, call $5.1\times$;
+\item \emph{method, same storage (the fair comparison):} \texttt{LINEARSOLVELOCAL} $\to$ \texttt{PSEUDOTIMELOCAL}, loop $1.49\times$, call $3.2\times$;
+\item \emph{method, gathered storage:} \texttt{LINEARSOLVE} $\to$ \texttt{PSEUDOTIME}, loop $1.42\times$, call $1.74\times$;
+\item \emph{overall:} \texttt{LINEARSOLVE} $\to$ \texttt{PSEUDOTIMELOCAL}, loop $2.66\times$ ($158.3\to59.5$\,s), call $8.9\times$.
+\end{itemize}
+
+The largest single gain is the storage, not the method: most of the original cost was exchanges, and the local linear solve removes most of them while still converging every call. The pseudo-time step then removes what is left of the solve. With \texttt{LAST} and tolerance $10^{-3}$ the local linear solve converges in one iteration (the reported maximum is 1), so one call is the initial residual and one iteration: two gather--scatters and four reductions, each reduction a device--host copy and an \texttt{MPI\_Allreduce}. One pseudo-time call is one gather--scatter and no reduction. The factor $3.2$ between them is almost entirely these synchronisation points; the arithmetic is small on the H100. The bandwidth penalty of the local storage seen on the laptop (Section~\ref{sec:localcost}) does not appear here: per rank the local vectors are a few megabytes, moved in microseconds.\heur
+
+The remaining \texttt{MoveMesh} time of \texttt{PSEUDOTIMELOCAL}, about 8\,s or $50\,\mu$s per call without the timer, is close to the floor of one gather--scatter with its synchronisation and MPI exchange, a few kernel launches, and the geometry update, which all methods share. Removing it entirely would shorten the loop by at most 13\%; the flow solver, 87\% of the loop, is now the cost to work on.
+
+Accuracy is unchanged by the storage: each local variant gives exactly the $\Jmin$ of its global counterpart. The two methods differ by $4\times10^{-4}$ in $\Jmin$, the pseudo-time step being slightly better, and the flow solution norms at $T=10$ differ by $8\times10^{-10}$ (relative $5\times10^{-11}$): $16.3323220426$ for the linear solve and $16.3323220434$ for the pseudo-time step. The norm of the pseudo-time run changes in the thirteenth digit between the timed and untimed runs, which is round-off from the order of summation. This is a single integral measure; forces are the stronger test of whether the lag of the pseudo-time grid velocity affects the flow. Section~\ref{sec:airfoil} compares the forces on a plunging airfoil; a case at higher Reynolds number, with flow fields, remains open.
+
+\subsection{Plunging airfoil on MareNostrum 5: forces}
+\label{sec:airfoil}
+
+\begin{sloppypar}A NACA0012 airfoil of chord $c=1$ heaves rigidly, $h(t)=H_0\sin\Omega t$, in a uniform stream $U=0.1$, with $H_0=0.08$ and $\Omega=U\,\mathrm{Sr}/H_0=0.575$ ($\mathrm{Sr}=0.46$, period $10.93$). With $\nu=1.081\times10^{-4}$ the Reynolds number is $Uc/\nu\approx925$. The mesh \texttt{plunging\_airfoil\_mid.msh} has 23{,}568 triangles, 6{,}359 of them in the PML, and 42 edges on the airfoil. The wall velocity is $\dot h$ in $-y$ (\texttt{data/bnsAleAirfoil2D.h}, \texttt{[ALE TEST] SOLVEMESH}); the interior grid velocity comes from the mesh problem, and the PML interface and the PML mesh are fixed. P3, SARK4, CFL $0.3$ ($\Delta t\approx2.9\times10^{-4}$), $T=100$ (about nine periods, 346{,}100 steps), four ranks with one H100 GPU each, Jacobi PCG with \texttt{LAST} and \texttt{ABS/REL-RHS-2NORM}. Three runs: \texttt{LINEARSOLVELOCAL} at the production tolerance $10^{-3}$; \texttt{PSEUDOTIMELOCAL} with $\omega=1/2$; and a reference, \texttt{LINEARSOLVELOCAL} at tolerance $10^{-8}$ (up to 63 iterations per solve), which follows the harmonic mesh path. The gathered variants were not run, since each local variant reproduces its gathered counterpart (Section~\ref{sec:mn5b}). With \emph{X} one of \texttt{LinearSolveLocal}, \texttt{PseudoTimeLocal} and \texttt{Reference}, the rc files are \texttt{setupMdsAirfoil\emph{X}MN5Tri2D.rc}.\end{sloppypar}
+
+The forces on the airfoil are written every $0.1$ time units, about 110 samples per period, and scaled as $C=F/(\tfrac12\rho U^2c)=200\,F$. Over the last four periods, $t\in[56.3,100]$, each coefficient is fitted by its mean and three harmonics of $\Omega$ (script \texttt{solvers/bns/ideas/airfoil\_forces/compare\_forces.py}). Table~\ref{tab:airfoil} gives the results and Figure~\ref{fig:airfoil} the histories.
+
+\begin{table}[h]
+\centering\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcccccccc}
+\toprule
+ & loop & per step & mean & $C_L$ & \multicolumn{3}{c}{difference to the reference} & \\
+method & (s) & (ms) & $C_D$ & amplitude & rms $\Delta C_L$ & max $|\Delta C_L|$ & rms $\Delta C_D$ & $\Jmin$ \\
+\midrule
+reference, tol $10^{-8}$ & 4554 & 13.2 & 0.02849 & 4.33657 & -- & -- & -- & 0.959708 \\
+\texttt{LINEARSOLVELOCAL} & 586.7 & 1.70 & 0.02849 & 4.33655 & $6.1\times10^{-5}$ & $1.4\times10^{-4}$ & $1.1\times10^{-5}$ & 0.959399 \\
+\texttt{PSEUDOTIMELOCAL} & 357.7 & 1.03 & 0.02849 & 4.33652 & $1.6\times10^{-4}$ & $4.0\times10^{-4}$ & $3.2\times10^{-5}$ & 0.958842 \\
+\bottomrule
+\end{tabular}
+\caption{Plunging airfoil, four H100 GPUs, $T=100$. Force statistics over the last four periods; $\Jmin$ over the whole run. No \texttt{MoveMesh} timer.}
+\label{tab:airfoil}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{airfoil_forces.png}
+\caption{Plunging airfoil. Left: lift and drag coefficients over the whole run; the three curves lie on top of each other. Right: differences to the reference over the last four periods.}
+\label{fig:airfoil}
+\end{figure}
+
+\emph{Cost.} The time loop of the pseudo-time step is $1.64\times$ shorter than that of the local linear solve, against $1.49\times$ on the rod. The airfoil mesh has about 5{,}900 elements per rank, so the flow solver does less work per step and the synchronisations of the solve weigh more. The runs had no \texttt{MoveMesh} timer, but the difference of the loops, 229\,s over about $1.39\times10^6$ calls, is $0.17$\,ms per call, close to the $0.18$\,ms between the two methods on the rod (Table~\ref{tab:mn5}).
+
+\emph{Forces.} The mean drag and the lift amplitude agree to five digits in all three runs. The root-mean-square difference in $C_L$ is $1.4\times10^{-5}$ of the lift amplitude for the linear solve and $3.8\times10^{-5}$ for the pseudo-time step; in all three error measures the pseudo-time step is about $2.7$ times further from the reference than the production solve. The phase of the first harmonic of $C_L$ differs from the reference by $0.001^\circ$, i.e.\ $2\times10^{-5}$ time units or a tenth of $\Delta t$: there is no measurable lag in the forces. The two difference curves are periodic with the heave and peak at the same phases, with the pseudo-time curve about $2.7$ times larger, which suggests one mechanism for both:\heur\ the wall velocity is exact in every run, so the forces see the interior mesh path only through the discretisation error, and a slightly different path changes that error slightly. The flow-solution norms at $T=100$ differ from the reference by $2.1\times10^{-10}$ (linear solve) and $4.9\times10^{-10}$ (pseudo-time), relative.
+
+\emph{Mesh.} The pseudo-time mesh is slightly more strained: $\Jmin=0.95884$ against $0.95971$ for the reference and $0.95940$ for the linear solve. The difference to the reference, $9\times10^{-4}$, is about 2\% of the deformation $1-\Jmin\approx0.04$, and it fits the lag picture of Section~\ref{sec:lag}, with the far field trailing and the strain staying nearer the wall.\heur\ The pseudo-time minimum occurs at $t=2.8$, the first maximum of the heave; its later cycles stay near $0.959$. Here the order of the two methods is the reverse of the rod runs, where the pseudo-time step had the slightly higher $\Jmin$ and was closer to the reference (Tables~\ref{tab:accuracy} and \ref{tab:mn5}); both differences are small in both cases. The near-unit maxima of $\Jmin(t)$, when the airfoil passes $h=0$, vary from cycle to cycle in all three runs, the reference included, because the narrow peaks fall between the samples; they show no drift.
+
+\emph{Dependence on the time step.} The lag model predicts that the error of the pseudo-time step is proportional to $\tau\propto\Delta t$ (Section~\ref{sec:lag}). To test this, \texttt{PSEUDOTIMELOCAL} was also run at CFL $0.6$ and $0.15$, and the reference at CFL $0.6$; all other settings are those above. The reference at CFL $0.15$ did not fit into the two-hour limit of the available queue, and it is not needed: the references at CFL $0.6$ and $0.3$ differ by $1.6\times10^{-7}$ in rms $\Delta C_L$, $1.6\times10^{-8}$ in rms $\Delta C_D$ and $1.8\times10^{-12}$ in the final norm, about $2000$ times less than any difference of the pseudo-time step. The time-integration error of the reference is therefore negligible, and the reference at CFL $0.3$ serves for all three pseudo-time runs (against the reference at CFL $0.6$, the CFL-$0.6$ differences are the same to three digits). Table~\ref{tab:airfoilcfl} gives the results.
+
+\begin{table}[h]
+\centering\footnotesize\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lcccccccc}
+\toprule
+ & & & \multicolumn{4}{c}{difference to the reference (CFL $0.3$)} & & \\
+method & CFL & steps & rms $\Delta C_L$ & max $|\Delta C_L|$ & rms $\Delta C_D$ & phase & $\Jmin^{\mathrm{ref}}-\Jmin$ & loop (s) \\
+\midrule
+pseudo-time, $\omega=1/2$ & 0.6 & 173{,}050 & $3.27\times10^{-4}$ & $7.85\times10^{-4}$ & $6.39\times10^{-5}$ & $-4.5\times10^{-5}$ & $1.74\times10^{-3}$ & 179.4 \\
+pseudo-time, $\omega=1/2$ & 0.3 & 346{,}100 & $1.65\times10^{-4}$ & $3.96\times10^{-4}$ & $3.22\times10^{-5}$ & $-2.3\times10^{-5}$ & $8.7\times10^{-4}$ & 357.7 \\
+pseudo-time, $\omega=1/2$ & 0.15 & 692{,}200 & $8.27\times10^{-5}$ & $1.99\times10^{-4}$ & $1.61\times10^{-5}$ & $-1.2\times10^{-5}$ & $4.2\times10^{-4}$ & 713.4 \\
+\midrule
+linear solve, $10^{-3}$ & 0.3 & 346{,}100 & $6.05\times10^{-5}$ & $1.42\times10^{-4}$ & $1.13\times10^{-5}$ & $-0.8\times10^{-5}$ & $3.1\times10^{-4}$ & 586.7 \\
+reference, $10^{-8}$ & 0.6 & 173{,}050 & $1.6\times10^{-7}$ & $4.8\times10^{-7}$ & $1.6\times10^{-8}$ & $2\times10^{-8}$ & $1\times10^{-6}$ & 2609 \\
+\bottomrule
+\end{tabular}
+\caption{Plunging airfoil, CFL ladder. Differences to the reference at CFL $0.3$ ($\Jmin^{\mathrm{ref}}=0.959708$) over the last four periods; phase is the shift of the first harmonic of $C_L$ in time units, negative when the run is ahead of the reference.}
+\label{tab:airfoilcfl}
+\end{table}
+
+Every error measure of the pseudo-time step halves with $\Delta t$: from CFL $0.6$ to $0.3$ to $0.15$ the rms $\Delta C_L$ falls by factors $1.98$ and $1.99$, the maximum and the drag difference by the same factors, and the deficit in $\Jmin$ by $2.01$ and $2.06$. The error is first order in $\Delta t$, as predicted by $\tau\propto\Delta t$; this is the first measurement of that statement, which was a heuristic until now. The phase shift of the forces is also proportional to $\Delta t$ and stays below a tenth of the time step. Its sign is the opposite of the mesh lag: the forces are slightly \emph{ahead} of the reference. The forces see the mesh path only through the discretisation error, so the model does not predict this sign. The cost per step is the same at every CFL, $1.03$\,ms, so the loop time is proportional to $1/\Delta t$.
+
+\emph{Accuracy at equal cost.} At the same CFL the pseudo-time step is $1.64\times$ faster than the production solve and its error is $2.7$ times larger. Refining $\Delta t$ is not the way to close this gap: matching the production solve would need CFL $\approx0.11$ and about $960$\,s, against $587$\,s for \texttt{LINEARSOLVELOCAL} at CFL $0.3$, and already at CFL $0.15$ the pseudo-time run is slower ($713$\,s) and still less accurate ($8.3\times10^{-5}$ against $6.1\times10^{-5}$). Both errors are of order $10^{-5}$ of the lift amplitude, far below the spatial discretisation error (next paragraph); if the gap matters, the remedies of Section~\ref{sec:lag} reduce the error at fixed $\Delta t$ and one exchange per stage, the momentum step in general and the amplitude scaling exactly for this rigid heave.
+
+\emph{Polynomial degree $N=4$.} To size the spatial discretisation error and to see how the difference between the pseudo-time step and the reference depends on the flow resolution, both were repeated at P4 on the same mesh. The CFL number was set to $0.3\cdot25/16=0.46875$, which keeps $\Delta t$ (and the 346{,}100 steps) of the P3 runs; at CFL $0.3$, $\Delta t$ would shrink by $16/25$ and, by Table~\ref{tab:airfoilcfl}, the difference would shrink by the same factor for a reason unrelated to the spatial resolution. The grid velocity is computed on the P1 companion mesh, which does not depend on $N$, so with the same $\Delta t$ the mesh paths are those of the P3 runs: the final $\Jmin$ of both runs agrees with the P3 values to thirteen digits. Only the flow discretisation changes. Table~\ref{tab:airfoiln4} gives the results.
+
+\begin{table}[h]
+\centering\footnotesize\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lcccccc}
+\toprule
+ & rms $\Delta C_L$ & max $|\Delta C_L|$ & rms $\Delta C_D$ & phase & final norm & loop (s) \\
+ & & & & (time) & (rel.) & PT / ref \\
+\midrule
+PT $-$ ref, $N=3$ & $1.65\times10^{-4}$ & $3.96\times10^{-4}$ & $3.22\times10^{-5}$ & $-2.3\times10^{-5}$ & $4.9\times10^{-10}$ & 358 / 4554 \\
+PT $-$ ref, $N=4$ & $1.04\times10^{-4}$ & $2.25\times10^{-4}$ & $3.24\times10^{-5}$ & $-1.3\times10^{-5}$ & $2.5\times10^{-9}$ & 378 / 4593 \\
+\midrule
+ref $N=3$ $-$ ref $N=4$ & $1.08\times10^{-2}$ & $1.92\times10^{-2}$ & $8.86\times10^{-3}$ & & & \\
+\bottomrule
+\end{tabular}
+\caption{Plunging airfoil, P3 against P4 with the same $\Delta t$ (CFL $0.3$ and $0.46875$), four H100 GPUs, last four periods; PT: \texttt{PSEUDOTIMELOCAL}, ref: reference. The last row, the change of the reference from P3 to P4, is a lower bound for the spatial discretisation error of the P3 forces.}
+\label{tab:airfoiln4}
+\end{table}
+
+The two references differ by $1.08\times10^{-2}$ in rms $C_L$, $2.5\times10^{-3}$ of the lift amplitude, and by $8.9\times10^{-3}$ in rms $C_D$, against a mean drag coefficient of $0.028$; the amplitude of the drag oscillation changes from $0.0955$ to $0.1079$. This change is a lower bound for the spatial error of the P3 forces, and it shows that the drag is only coarsely resolved on this mesh at P3. Against it, the pseudo-time step changes the P3 forces by $1.5\%$ of the discretisation error in lift ($1.65\times10^{-4}/1.08\times10^{-2}$) and by $0.36\%$ in drag ($3.2\times10^{-5}/8.9\times10^{-3}$). Replacing the linear solve by the pseudo-time step changes the forces one to two orders of magnitude less than going from P3 to P4 does.
+
+From P3 to P4 the difference in lift decreases by a factor $1.6$, and its maximum and its phase shift by $1.8$ and $1.7$, consistent with the explanation that the forces see the mesh path only through the spatial discretisation error. The difference in drag does not decrease ($3.2\times10^{-5}$ at both degrees), and the relative difference of the final solution norms increases from $4.9\times10^{-10}$ to $2.5\times10^{-9}$. A part of the drag difference is therefore independent of $N$ at this resolution; a possible cause\heur\ is that the wall stresses are sensitive to the shape of the near-wall elements, which differ slightly between the two mesh paths and do not change under $p$-refinement on a fixed mesh. That all differences vanish under refinement is shown for the lift, not for the drag; a finer mesh, rather than a higher degree, would decide it. The cost of the pseudo-time run rises by only $6\%$ from P3 to P4: with about 5{,}900 elements per rank the run is dominated by latency.
+
+Not yet known: whether the drag difference decreases under mesh refinement; and whether the error of the production solve is set by its tolerance and stays constant as $\Delta t$ decreases, as argued in Section~\ref{sec:lag}, which needs \texttt{LINEARSOLVELOCAL} at other CFL numbers.
+
+\section{Relation to the damped-wave grid motion of Leprevost et al.}
+\label{sec:leprevost}
+
+\subsection{Their method}
+
+Leprevost, Faucher and Puscas \cite{leprevost2023hyperbolic} also remove the linear solve of the harmonic grid problem, by turning it into a damped wave equation for the grid velocity $\mathbf w$ with a fictitious density $\rho_g$, damping $d_g$ and stiffness $k_g$:
+\begin{equation}
+\rho_g\,\frac{\partial^2\mathbf w}{\partial t^2} + d_g\,\frac{\partial\mathbf w}{\partial t} - k_g\,\Delta\mathbf w = \mathbf 0 \quad\text{in }\Omega_f(t), \qquad \mathbf w = \mathbf w_{\Gamma_i}\ \text{on }\Gamma_i(t), \qquad \mathbf w = \mathbf 0\ \text{elsewhere on }\partial\Omega_f(t).
+\label{eq:leprevost}
+\end{equation}
+They discretise it with continuous P1 elements, lumped mass and damping matrices (both from $\int\phi_i\phi_j$), and the explicit central-difference (Newmark) scheme, so that every step needs one matrix--vector product. The step is bounded by a one-dimensional CFL condition $\Delta t_g < \alpha\,h\sqrt{\rho_g/k_g}$ with a safety factor $\alpha\in(0,1)$, and their reported grid steps vary during a run. Their flow solver (TrioCFD) is implicit and incompressible, so the fluid step is 40 to 500 times the grid step and the grid problem is subcycled. A damping comparable to the stiffness gives a quasi-static grid; on a case derived from Turek's benchmark their stiff grid reproduces the minimum Jacobian of the harmonic grid. They expect the approach to be most competitive when the fluid and grid steps are comparable, as for compressible flows (their Table~3), but do not study that case. The companion note \texttt{explicit\_grid\_velocity} reviews the paper in more detail (its Idea~B).
+
+\subsection{Differences}
+
+\begin{table}[h]
+\centering\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{>{\raggedright}p{3.0cm} >{\raggedright}p{5.6cm} >{\raggedright\arraybackslash}p{5.6cm}}
+\toprule
+ & Leprevost et al.\ \cite{leprevost2023hyperbolic} & this note \\
+\midrule
+equation & second order in time (damped wave) & first order (parabolic relaxation, Richardson) \\
+time & physical; the grid is a fictitious material ($\rho_g$, $k_g$, $d_g$) & pseudo-time; only the steady state has a meaning \\
+scaling & lumped mass, one global step & $D^{-1}$, a node-wise pseudo-time step \\
+step size & CFL bound, $\Delta t_g\propto h$, evaluated on the current mesh & fixed $\omega$, $D$ built once on the initial mesh \\
+steps per fluid step & 40--500 (subcycling) & 4--5 (one per Runge--Kutta stage) \\
+start & from rest, with a start-up transient & one converged solve \\
+stiffness & constant $k_g$ & element-wise $\gamma$ \\
+parameters & $\rho_g$, $k_g$, $d_g$, $\alpha$, chosen by experiment & $\omega$ \\
+flow solver & implicit, incompressible, eight CPU cores & explicit DG (SARK4), GPU, several ranks \\
+deformation tested & moderate & large ($\Jmin\approx0.62$ at $T=10$) \\
+\bottomrule
+\end{tabular}
+\caption{The damped-wave grid motion of \cite{leprevost2023hyperbolic} and the pseudo-time step of this note.}
+\label{tab:leprevost}
+\end{table}
+
+Three of these differences matter for the next version.
+
+\paragraph{The regime.} An explicit DG flow step is already short, so one grid step per stage needs no subcycling. This is the regime that \cite{leprevost2023hyperbolic} expect to be the most favourable for an explicit grid problem; here it is the default.
+
+\paragraph{The step follows the current mesh.} Their step comes from a CFL bound on the current cell size; the pseudo-time step uses a scaling frozen on the initial mesh. The loss of stability of Section~\ref{sec:mn5} is consistent with that difference. The analogue of their adaptive step is to rebuild the scaling on the current geometry, preferably in the $\ell_1$ form \eqref{eq:l1}, which is stable on any mesh.
+
+\paragraph{Inertia is an algorithmic gain.} With central differences, \eqref{eq:leprevost} is a second-order Richardson iteration: a fixed-parameter momentum (heavy-ball) method, or Frankel's method. A change of the boundary data travels into the domain as a damped wave, about one element per step, instead of by diffusion, and the error decays at a rate governed by $\sqrt{\kappa}$ rather than $\kappa$, $\kappa=\lambda_{\max}/\lambda_{\min}$ of the scaled operator. This is why their step scales with $h$ while the parabolic one scales effectively with $h^2$, and it targets the weak point of the parabolic form, the lag of the smooth modes. Their observation that a large damping gives a quasi-static grid is the overdamped limit: with $\rho_g\to0$, \eqref{eq:leprevost} becomes $d_g\,\partial_t\mathbf w = k_g\Delta\mathbf w$, the parabolic form of this note. The pseudo-time step is therefore the zero-inertia end of their family. In the toy problems of the companion note, the parabolic relaxation distorted the wall layer of a translating body ten times more than its own strain, while a mass-scaled damped wave did not (Table~3 there). Those relaxations started from rest and were integrated in physical time, so they are not identical to the per-stage step with converged start used here, but they point the same way.
+
+\subsection{A second-order step}
+
+Writing the central-difference discretisation of $P\,\ddot\bv + C\,\dot\bv = \bb - A\bv$ with diagonal $P$ and $C=c\,P$, and choosing $P$ proportional to the scaling $D$ (mass scaling, so that every node sits at the same CFL number), gives the update
+\begin{equation}
+\bv^{k+1} = \bv^{k} + \beta\,\big(\bv^{k}-\bv^{k-1}\big) + \omega\,D^{-1}\big(\bb - A\bv^{k}\big), \qquad 0\le\beta<1,
+\label{eq:momentum}
+\end{equation}
+with $\beta=(1-\tfrac12 c\Delta t)/(1+\tfrac12 c\Delta t)$ set by the damping. For an eigenvalue $\lambda$ of $D^{-1}A$ the error obeys $e^{k+1}=(1+\beta-\omega\lambda)e^k-\beta e^{k-1}$, which is stable if and only if $0<\omega\lambda<2(1+\beta)$. With the $\ell_1$ scaling \eqref{eq:l1}, $\lambda\le1$, so $\omega<2(1+\beta)$ suffices on any mesh. The cost per stage stays at one operator application and no reduction; the additions are one stored vector per direction and one more vector update, which can be fused with the existing one. The choice of $\beta$ for tracking a moving solution, rather than for the fastest convergence to a fixed one, and the start (the companion note finds that a harmonic start alone leaves a permanent offset of the grid positions for the damped wave), are open.
+
+\section{Relation to the smoothed fluid velocity of Busto, Dumbser and R\'io-Mart\'in}
+\label{sec:busto}
+
+Busto, Dumbser and R\'io-Mart\'in \cite{busto2023ale} (Section~3.3 there) use two mesh motions in an ALE hybrid finite volume/finite element method for the incompressible Navier--Stokes equations. The first is the Laplace problem with the boundary velocity as Dirichlet data, solved with continuous P1 elements, which is our \texttt{LINEARSOLVE}. The second, their Section~3.3.2, moves the mesh with a smoothed fluid velocity,
+\begin{equation}
+\mathbf v^n = \mathbf v^* + \Delta t\,\varsigma\,\nabla^2\mathbf v^n \quad\text{in }\Omega^n, \qquad \mathbf v^* = \mathbf u^n, \qquad \mathbf v^n = \mathbf u^n \text{ on } \partial\Omega^n ,
+\label{eq:busto}
+\end{equation}
+once per time step, with a regularisation parameter $\varsigma$ chosen per test ($\varsigma=1$, 5, 10 and $10^3$ in their free-surface, sloshing and wave cases). Since $\mathbf v^n$ appears on both sides, \eqref{eq:busto} is one backward Euler step of the heat equation $\partial_s\mathbf v=\varsigma\nabla^2\mathbf v$ with pseudo-time step $\Delta s=\varsigma\Delta t$, started from the fluid velocity. In P1 elements it is the linear system $(M+\varsigma\Delta t\,A)\,\mathbf v^n = M\mathbf u^n$ plus the lifting; $\varsigma=0$ gives the Lagrangian mesh and $\varsigma\to\infty$ the harmonic extension of the boundary velocity.
+
+The construction is the pseudo-time problem of Section~\ref{sec:galerkin}, with three differences.
+\begin{itemize}[nosep]
+\item \emph{Implicit instead of explicit.} An implicit step diffuses over a distance $\sqrt{\varsigma\Delta t}$ in one step, an explicit one over about one element. The implicit step is unconditionally stable and carries information across the domain, which is why it needs a global solve every time step: it is a mass-shifted Laplace solve, better conditioned than $A$ alone but not cheaper in kind than \texttt{LINEARSOLVE}. The explicit step needs no solve and pays with the lag of the smooth modes.
+\item \emph{The transient is the answer.} Their step starts from the fluid velocity and stops after one step on purpose: the result is a filtered fluid velocity between the Lagrangian and the harmonic mesh, and there is no steady state that it approximates. Our step starts from the previous grid velocity and approximates the harmonic extension; its departure from it is an error.
+\item \emph{The scaling.} Their step has the genuine mass matrix and one uniform pseudo-time step $\varsigma\Delta t$; the mass matrix costs nothing extra because the system is solved anyway. Ours replaces $M$ by the Jacobi diagonal, a node-wise pseudo-time step (Section~\ref{sec:galerkin}), with the element-wise stiffness $\gamma$ instead of a constant $\varsigma$.
+\end{itemize}
+Following the fluid suits their free-surface and sloshing problems. In the external flows here, with inflow and outflow, a mesh that follows the fluid would be carried downstream by the free stream; the moving-body problems belong to their first option, the Laplace problem, and our step is an explicit, locally time-stepped relaxation of it. Within the family of steps $P\,\dot\bv=\bb-A\bv$ of \eqref{eq:Pstep}, their method is the backward Euler step with $P=M$, the pseudo-time step of this note the forward Euler step with $P=D$, and the method of Leprevost et al.\ the second-order (wave) variant.
+
+\section{The lag of the pseudo-time step}
+\label{sec:lag}
+
+\subsection{A model of the lag}
+
+Let $\bv_*^k$ be the exact grid velocity at call $k$, the solution of $A\bv_*^k=\bb^k$ on the current geometry, and $\mathbf e^k=\bv^k-\bv_*^k$ the error. The step uses the current boundary data, $\bv^{k+1}=\bv^k+\omega D^{-1}A\,(\bv_*^{k+1}-\bv^k)$, so
+\begin{equation}
+\mathbf e^{k+1} = \big(I-\omega D^{-1}A\big)\big(\mathbf e^k-\boldsymbol\delta^k\big), \qquad \boldsymbol\delta^k=\bv_*^{k+1}-\bv_*^k .
+\end{equation}
+For an eigenmode of $D^{-1}A$ with eigenvalue $\lambda$ and a target that changes at a steady rate, $\delta=\Delta t_{\text{call}}\,\partial_t v_*$, the error settles at
+\begin{equation}
+e_\infty = -\frac{1-\omega\lambda}{\omega\lambda}\,\delta \approx -\tau_\lambda\,\partial_t v_*, \qquad \tau_\lambda=\frac{\Delta t_{\text{call}}}{\omega\lambda} .
+\label{eq:lag}
+\end{equation}
+Each mode follows its target as a first-order low-pass filter with time constant $\tau_\lambda$: the interior mesh is the harmonic mesh delayed by $\tau_\lambda$, mode by mode. The local modes, $\lambda\sim1$, lag by about one call. The smoothest mode has $\lambda_{\min}\sim N^{-2}$, with $N$ the number of elements across the domain, so $\tau\sim N^2\Delta t_{\text{call}}/\omega$.\heur\ In the MareNostrum run of Section~\ref{sec:mn5b}, $\Delta t_{\text{call}}\approx6\times10^{-5}$; with $N\sim100$ and $\omega=1/2$, $\tau$ is of order one time unit, a noticeable phase against, for example, the plunging-airfoil period of $10.9$.\heur\ (On the airfoil mesh, the forces show no such phase; Section~\ref{sec:airfoil}.) Under uniform refinement $\Delta t\propto h\propto1/N$, so $\tau$ grows like $N$ in physical time. For periodic motion of angular frequency $\Omega$ the mode trails its target by the phase $\arctan(\Omega\tau_\lambda)$ and is attenuated by $1/\sqrt{1+\Omega^2\tau_\lambda^2}$.
+
+\subsection{Consequences}
+
+\begin{itemize}[nosep]
+\item \emph{No consistency error.} The boundary velocity is exact at every call, and the mesh is moved with the same velocity that the flow solver uses, so the geometric conservation law holds. In ALE the interior velocity is free as long as the mesh stays valid; the lag changes the mesh path, not the consistency.
+\item \emph{No growing drift.} The position error is $\int\mathbf e\,dt\approx\tau_\lambda\,\Delta v_*$, bounded by the delay times the change of the target velocity, and periodic for periodic motion.
+\item \emph{The lag goes to the soft elements.}\heur\ The slow modes of $D^{-1}A$ minimise the $\gamma$-weighted gradient energy relative to $D$, so they carry their gradients in the soft, large far-field elements and keep them out of the stiff, small elements next to the moving wall. The stiffness weighting that protects the near-wall elements in the harmonic problem also protects them against the lag.
+\item \emph{The measurements agree.} On the rod test (Table~\ref{tab:accuracy}) the pseudo-time step was closer to the tightly converged reference than the production linear solve, $3.7\times10^{-4}$ against $9.2\times10^{-3}$ in $\Jmin$: the solve at tolerance $10^{-3}$ also lags, by up to its tolerance. In the MareNostrum run the pseudo-time step had the slightly higher $\Jmin$ (Table~\ref{tab:mn5}). On the plunging airfoil (Section~\ref{sec:airfoil}) the forces show no measurable phase lag ($0.001^\circ$) and differ from the reference by $3.8\times10^{-5}$ of the lift amplitude, $2.7$ times the difference of the production solve; $\Jmin$ is lower by $9\times10^{-4}$. Over CFL $0.6$, $0.3$ and $0.15$ all these differences halve with $\Delta t$ (Table~\ref{tab:airfoilcfl}): the error is first order in $\Delta t$, as $\tau\propto\Delta t$ predicts.
+\end{itemize}
+The risks are motions that are fast compared with $\tau$. With an impulsive start, a high frequency or an abrupt change, $\Omega\tau\gtrsim1$, the far field hardly moves and the deformation is squeezed into the band that the diffusion has reached, about $\sqrt{\text{number of calls}}$ elements wide; $\Jmin$ would fall there. Much finer meshes move towards this regime because $\tau$ grows with $N$.
+
+\subsection{Ways to reduce the lag}
+
+In order of value per operator application (all estimates heuristic):
+\begin{enumerate}[nosep]
+\item \emph{$m$ Jacobi steps per stage.} The geometry is fixed within a stage, so these are Jacobi sweeps on one system, and $\tau\to\tau/m$. The gain is only linear; removing the slowest mode would need $m\sim N^2$. Each extra step costs one residual kernel, one gather--scatter and one update, but no reduction, and the fixed part of \texttt{MoveMesh} is unchanged. Since the cost on several ranks is set by the synchronisations, a few extra steps remain cheaper than \texttt{LINEARSOLVELOCAL} (two gather--scatters and four reductions per call), but this is the least effective use of operator applications.
+\item \emph{$m$ Chebyshev steps.} The same operator applications and still no reduction, but the smooth modes are damped by about $m^2$ instead of $m$. The method needs bounds on the spectrum; the $\ell_1$ scaling \eqref{eq:l1} gives $\lambda_{\max}\le1$. This is the way to spend extra steps if any are spent.
+\item \emph{Momentum across stages.} The step \eqref{eq:momentum} keeps one operator application per stage, and $\tau$ scales with $N$ instead of $N^2$, a gain of about $N$ at no extra cost. The price is possible overshoot in tracking and the choice of $\beta$.
+\item \emph{Scale the amplitude, relax only the shape.} The target is linear in the boundary data. For a rigid motion, $\bv_*=\sum_j a_j(t)\,\boldsymbol\varphi_j$, with $\boldsymbol\varphi_j$ the harmonic extensions of the unit rigid modes (two translations and one rotation in 2D); for the plunging airfoil, $\bv_*=\dot h(t)\,\boldsymbol\varphi_y$. Relaxing the unit fields $\boldsymbol\varphi_j$ and multiplying by the known $a_j(t)$ in every stage leaves the step only the slow change of the $\boldsymbol\varphi_j$ with the geometry; the oscillating amplitude, which drives the lag, is exact. The cost is three fields per gather--scatter instead of two, the same number of exchanges. It is exact for prescribed rigid motion; a deforming body such as the flexible rod would need a small modal basis of its boundary motion.
+\item \emph{One multigrid V-cycle per stage}, as a stationary step without Krylov acceleration and therefore without reductions. The coarse levels remove the smooth lag almost entirely, but every level adds exchanges, and the cost moves back towards the linear solve.
+\end{enumerate}
+Before any of these, the lag should be measured: at report times, the relative residual $\|\bb-A\bv\|/\|\bb\|$, or the difference from a tight solve on a copy of the state, costs one reduction or one solve per report, not per stage. If the lag matters, the momentum step and, for prescribed rigid motion, the amplitude scaling remove most of it while keeping one exchange per stage.
+
+\section{Conclusions and open items}
+\label{sec:conclusions}
+
+The grid velocity does not need a linear solve in every stage. One Jacobi-scaled pseudo-time step of the same elliptic problem, started from one converged solve, is a consistent Galerkin construction: the lumped mass matrix with a node-wise pseudo-time step, written as $\omega D^{-1}$. It is cheaper per call than the one-iteration solve and more accurate than the loose solve on the short rod test. Keeping the conjugate-gradient step length does not help, because the step length is what costs the second operator application and the reductions. With a scaling frozen on the initial mesh and $\omega=1$, however, the step lost stability in a long run with strong deformation; $\omega=1/2$ completed the same run with the minimum relative Jacobian of the linear solve to within $4\times10^{-4}$.
+
+On several ranks the cost of the grid velocity is the number of synchronisations, not the arithmetic. Keeping the grid velocity in element-local storage, with both directions in every exchange, reduces a call to one gather--scatter per operator application. On four H100 GPUs this alone makes the linear solve $1.8\times$ faster over the whole time loop; the pseudo-time step in the same storage is another $1.5\times$ faster, $2.7\times$ faster than the original solve, and brings the grid velocity from about two thirds of the loop to about 13\%. The flow solver is now the dominant cost. \texttt{LINEARSOLVELOCAL} is a drop-in replacement with identical iterates and is worth using regardless of the pseudo-time step. On a plunging airfoil the pseudo-time step is $1.64\times$ faster than \texttt{LINEARSOLVELOCAL} over the time loop, and its forces differ from a tightly converged reference by $4\times10^{-5}$ of the lift amplitude, with no measurable phase lag: the lag of the mesh does not reach the forces at a visible level in this case. Over CFL $0.6$, $0.3$ and $0.15$ this difference halves with the time step, which confirms the prediction $\tau\propto\Delta t$ of the lag model; matching the smaller error of the production solve by refining $\Delta t$ would cost more than the solve, so if the gap matters it should be closed by the momentum step or the amplitude scaling, at fixed $\Delta t$. Measured against the spatial discretisation error, the gap is small: the pseudo-time step changes the P3 forces by $1.5\%$ (lift) and $0.4\%$ (drag) of the change from P3 to P4; from P3 to P4 the lift difference decreases, the drag difference does not.
+
+The step itself can still be made more robust at the same cost, one operator application and no reduction per stage: the $\ell_1$ scaling recomputed on the current geometry, which would remove the need for a small $\omega$, and the momentum term of \eqref{eq:momentum}, which places the method in the damped-wave family of \cite{leprevost2023hyperbolic}.
+
+Open items:
+\begin{itemize}[nosep]
+\item a case at higher Reynolds number comparing \texttt{LINEARSOLVELOCAL} and \texttt{PSEUDOTIMELOCAL} through forces and flow fields;
+\item for the plunging airfoil: \texttt{LINEARSOLVELOCAL} at other CFL numbers, to test whether its error stays at the level set by the tolerance; and the pseudo-time and reference runs on a finer mesh, to see whether the drag difference, unchanged from P3 to P4, decreases under mesh refinement;
+\item a measurement of the lag at report times (Section~\ref{sec:lag}), and, if it matters, the amplitude scaling for prescribed rigid motion;
+\item the largest $\omega$ that completes the extreme case, and the $\Jmin$ history of the failed $\omega=1$ run between $t=6$ and $t=8$;
+\item the $\ell_1$ scaling \eqref{eq:l1} on the current geometry, and the momentum step \eqref{eq:momentum}, in the element-local form;
+\item the element-local variants in three dimensions;
+\item restricting \texttt{aleRhsLaplace} to the elements that touch $\Gamma_D$ (gathered variants only; the local ones compute the lifting inside the residual kernel);
+\item removing the experimental \texttt{PCG1} option.
+\end{itemize}
+
+\begin{thebibliography}{2}
+\bibitem{busto2023ale} S.~Busto, M.~Dumbser, L.~R\'io-Mart\'in, An Arbitrary-Lagrangian-Eulerian hybrid finite volume/finite element method on moving unstructured meshes for the Navier-Stokes equations, \emph{Applied Mathematics and Computation} 437 (2023) 127539.
+\bibitem{leprevost2023hyperbolic} A.~Leprevost, V.~Faucher, M.~A.~Puscas, A computationally efficient dynamic grid motion approach for arbitrary Lagrange--Euler simulations, \emph{Fluids} 8 (2023) 156. \href{https://doi.org/10.3390/fluids8050156}{doi:10.3390/fluids8050156}.
+\end{thebibliography}
+
+\end{document}

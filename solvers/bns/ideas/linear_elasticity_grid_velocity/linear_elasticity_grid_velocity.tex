@@ -1,0 +1,158 @@
+% ---------------------------------------------------------------------------
+% Ideas for discussion: the LINEARELASTIC grid velocity. Bugs found and fixed,
+% element-local and pseudo-time variants, the stability criterion of the
+% pseudo-time step for elasticity, and first laptop measurements.
+% Companion of ../pseudo_time_grid_velocity/ (the LAPLACIAN case).
+% One paragraph per line (Overleaf). Build: pdflatex x2.
+% ---------------------------------------------------------------------------
+\documentclass[11pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\newcommand{\bv}{\mathbf{v}}
+\newcommand{\bb}{\mathbf{b}}
+\newcommand{\Jmin}{\mathcal{J}_{\min}}
+\newcommand{\heur}{\textsuperscript{\textcolor{orange!80!black}{\,(h)}}}
+
+\title{The linear-elasticity grid velocity\\[4pt]\large Fixes, element-local and pseudo-time variants, and the stability of the step}
+\author{}
+\date{November 27, 2026}
+
+\begin{document}
+\sloppy
+\maketitle
+
+\begin{abstract}
+The grid velocity of the moving-mesh Galerkin--Boltzmann solver can also be computed from a linear-elasticity problem (\texttt{[MDS DEFORMATION METHOD] LINEARELASTIC}) instead of the stiffness-weighted Laplacian. This note records what was needed to make that path usable and comparable with the Laplacian one. The elasticity solve did not converge at all, because the elasticity operator kernel lacked an argument that the operator call passes to every kernel since the stiffness-weighted Laplacian was introduced; with the argument added, Dirichlet conditions on the moving body and on the fixed physical/PML interface work together. The cross terms of the element operator had $\lambda$ and $\mu$ interchanged, which makes the element matrix indefinite; with Dirichlet conditions on every boundary the assembled system is nevertheless unchanged, because the difference is a null Lagrangian, so earlier results with all-Dirichlet boundaries are not affected. The Lam\'e parameters are now settings (\texttt{[MDS LAMBDA]}, \texttt{[MDS MU]}), the element stiffness $\gamma_e$ of the Laplacian can optionally scale them (\texttt{[MDS LINEAR ELASTIC GAMMA SCALING]}), the boundary kernels use all threads of a block, the Jacobi preconditioner exists for elasticity, and \texttt{PSEUDOTIMELOCAL} and \texttt{LINEARSOLVELOCAL} are available for elasticity. The pseudo-time step needs a smaller weight than for the Laplacian: on the airfoil mesh $\lambda_{\max}(D^{-1}A)=2.39$ for elasticity against $1.63$ for the Laplacian, so $\omega=1$ is unstable from the first step and $\omega\le1/2$ is recommended. Estimates marked \heur\ are heuristics.
+\end{abstract}
+
+\section{The elasticity problem}
+\label{sec:problem}
+
+Each component of the grid velocity $\bv=(u,v)$ solves, with the same Dirichlet data $g$ as the Laplacian problem (prescribed motion on the body, zero on the fixed boundaries and on the physical/PML interface),
+\begin{equation}
+-\nabla\cdot\sigma(\bv)=0,\qquad \sigma=\lambda\,(\nabla\cdot\bv)\,I+2\mu\,\varepsilon(\bv),\qquad \varepsilon=\tfrac12\big(\nabla\bv+\nabla\bv^{T}\big),
+\end{equation}
+on the continuous P1 companion mesh. Unlike the Laplacian, the two components are coupled, so there is one system with two unknowns per node instead of two independent scalar systems. With $K_{ab}(n,k)=\int_K\partial_a\phi_n\,\partial_b\phi_k$ (test function $\phi_n$, trial function $\phi_k$), the element operator is
+\begin{equation}
+\begin{aligned}
+(A_Kq)_u&=\gamma_e\big[(\lambda+2\mu)K_{xx}u+\mu K_{yy}u+\lambda K_{xy}v+\mu K_{yx}v\big],\\
+(A_Kq)_v&=\gamma_e\big[\lambda K_{yx}u+\mu K_{xy}u+\mu K_{xx}v+(\lambda+2\mu)K_{yy}v\big],
+\end{aligned}
+\label{eq:AK}
+\end{equation}
+evaluated from the reference matrices \texttt{Se} ($\int\partial_r\phi_n\partial_r\phi_k$, $\int\partial_r\phi_n\partial_s\phi_k$, $\int\partial_s\phi_n\partial_r\phi_k$, $\int\partial_s\phi_n\partial_s\phi_k$, stored as [test][trial]) and the geometric factors. The defaults $\lambda=1$, $\mu=0.35$ correspond to a Poisson ratio $\nu=\lambda/(2(\lambda+\mu))=0.37$.
+
+\textbf{Settings.} \texttt{[MDS LAMBDA]} and \texttt{[MDS MU]} (defaults $1.0$ and $0.35$, the values that were hard-coded before) are registered with the other mds settings, so every solver that embeds mds reads them under these names; the standalone mds solver reads them as \texttt{[LAMBDA]} and \texttt{[MU]}, as before. \texttt{[MDS LINEAR ELASTIC GAMMA SCALING]} (default \texttt{FALSE}) multiplies $\lambda$ and $\mu$ by the element stiffness $\gamma_e$ of the Laplacian deformation, which grows towards the moving body; without it $\gamma_e=1$. The factor enters every element operator: the operator of the solve, the Dirichlet lifting and the diagonal. With the scaling, an elasticity run protects the elements next to the body in the same way as the Laplacian run, so the two deformation methods can be compared without mixing in the weighting.
+
+\section{Two bugs in the elasticity operator}
+
+\subsection{A missing kernel argument}
+
+\texttt{mds\_t::Operator} passes the element stiffness \texttt{o\_gamma} to the Ax kernel; the argument was added for the stiffness-weighted Laplacian (commit cdce7dec). The elasticity kernel \texttt{mdsPartialAxLinElasticTri2D} had no such parameter, so every argument after $\mu$ was shifted by one: the kernel read $\gamma$ as its input vector and wrote its result into the conjugate-gradient vector. The conjugate-gradient method could not converge, ran to its limit of 5000 iterations in every stage, and a run made no visible progress. The standalone lifting kernel \texttt{mdsRhsBCLinElasticTri2D} had the same defect. Both kernels now take $\gamma$ and use it as in \eqref{eq:AK}.
+
+With this fixed, Dirichlet conditions on the moving body and on the fixed physical/PML interface (tag \emph{BoundingBox}) work together; the interface tags are the ones recovered in \texttt{mds\_t::BoundarySetup}, the same as for the Laplacian. On the airfoil mesh after $t=0.05$ of heave, the 4{,}517 plot nodes on the interface moved by at most $10^{-17}$, the PML nodes not at all, and the body by exactly $-H_0\sin(\Omega t)=-2.2997\times10^{-3}$. The interior moves by up to $3.2\times10^{-4}$ in $x$ as well, since elasticity couples the directions; the Laplacian gives no $x$-motion for a vertical heave.
+
+\subsection{Interchanged Lam\'e parameters in the cross terms}
+
+The cross terms of the element operator were $\lambda K_{yx}v+\mu K_{xy}v$ in the $u$-equation and $\mu K_{yx}u+\lambda K_{xy}u$ in the $v$-equation, i.e.\ \eqref{eq:AK} with $\lambda$ and $\mu$ interchanged in the coupling. The element matrix is still symmetric but not that of elasticity: on a P1 triangle with $\lambda=1$, $\mu=0.35$ its eigenvalues are $\{-0.54,0,0,0.83,1.22,2.49\}$ against $\{0,0,0,0.50,0.68,2.83\}$ for the standard matrix $|K|\,B^TCB$, which the corrected formula reproduces exactly. The rigid rotation $\bv=(y,-x)$ receives the energy $2(\mu-\lambda)<0$ instead of zero.
+
+The assembled system is nevertheless unchanged when every boundary node carries a Dirichlet condition, as in all our cases. The difference of the two operators is
+\begin{equation}
+(\lambda-\mu)\int_\Omega\big(\partial_x\phi\,\partial_yv-\partial_y\phi\,\partial_xv\big)\,dx=(\lambda-\mu)\int_\Omega\nabla\phi\cdot\nabla^{\perp}v\,dx ,
+\end{equation}
+a null Lagrangian: for a continuous piecewise-linear $v$ the rotated gradient $\nabla^\perp v=(\partial_yv,-\partial_xv)$ has a continuous normal component across element edges, hence zero divergence, and the integral vanishes for every test function $\phi$ that is zero on the boundary. The assembled rows of unmasked nodes are therefore identical, and so is the solution; a laptop run gave the same norm and minimum relative Jacobian to twelve digits before and after the fix. The interchange matters only where boundary nodes are unknowns, i.e.\ with traction-free (Neumann) boundaries. It is corrected in the elasticity Ax kernel, in the bns and standalone lifting kernels, and in the lifting kernel of the advection solver.
+
+\section{Implementation}
+
+\textbf{Boundary kernels.} The lifting kernel \texttt{aleRhsLinElasticTri2D} ran one element per thread block with \texttt{p\_Nmax} threads, six for P1, and \texttt{aleBCLinElasticTri2D} ran two launches with three threads per block, the problem fixed earlier for the Laplacian kernels. The lifting kernel now processes \texttt{p\_NblockV} elements per block with one thread per node, and the boundary kernel is one flat loop with 256 threads per block. The results are bit-identical to the old structure (same diagnostics and force files, with and without $\gamma$ scaling). The old kernels are kept in \texttt{bnsAleRhsLinElasticTri2D\_orig.okl}.
+
+\textbf{Jacobi preconditioner.} Elasticity had only the identity preconditioner. The diagonal has two entries per node,
+\begin{equation}
+\begin{aligned}
+A_{uu}(n,n)&=\gamma_eJ\big[(\lambda+2\mu)K_{xx}(n,n)+\mu K_{yy}(n,n)\big],\\
+A_{vv}(n,n)&=\gamma_eJ\big[\mu K_{xx}(n,n)+(\lambda+2\mu)K_{yy}(n,n)\big],
+\end{aligned}
+\end{equation}
+assembled over the elements and gathered with two fields per node; the cross terms do not enter the diagonal. \texttt{[MDS PRECONDITIONER] JACOBI} now works for elasticity and gives the same solution as the unpreconditioned solve. With $\gamma$ scaling, where the stiffness varies by orders of magnitude, it halves the time loop of the short test (Table~\ref{tab:laptop}).
+
+\textbf{\texttt{PSEUDOTIMELOCAL}.} The element-local storage of the Laplacian variant is already interleaved [element][node][field], which is the layout of the elasticity unknowns. The elasticity version keeps the three steps (write $g$ on the masked nodes and compute $r_K=-A_Kv_K$; one gather-scatter with two fields; $v\leftarrow v+\omega D^{-1}r$ at unmasked nodes) with the coupled operator \eqref{eq:AK} and a diagonal per node and field. The converged start of the first call is the coupled elasticity solve.
+
+\textbf{\texttt{LINEARSOLVELOCAL}.} The Laplacian variant runs two independent conjugate-gradient iterations that share every gather-scatter and reduction. Elasticity has one coupled system, so the elasticity version has one $\alpha$, one $\beta$ and one stopping test; the per-field partial sums of the shared reduction kernels are added on the host. Per call: one gather-scatter and one reduction to start, then per iteration one gather-scatter and three reductions, as for the Laplacian. It reproduces the gathered solve: identical iteration counts in every report, $\Jmin$ within $1.6\times10^{-10}$ at tolerance $10^{-8}$, identical solution norms.
+
+\section{Stability of the pseudo-time step for elasticity}
+\label{sec:stability}
+
+The step $\bv\leftarrow\bv+\omega D^{-1}(\bb-A\bv)$ is, with a fixed target, the iteration $\mathbf e\leftarrow(I-\omega D^{-1}A)\,\mathbf e$. Since $A$ is symmetric positive definite and $D$ positive, $D^{-1}A$ is similar to $D^{-1/2}AD^{-1/2}$ and has real positive eigenvalues, and the step is stable if and only if
+\begin{equation}
+\omega\,\lambda_{\max}(D^{-1}A)<2 ,
+\end{equation}
+the same criterion as for the Laplacian. What changes is the size of $\lambda_{\max}$.
+
+\textbf{No M-matrix.} For the P1 Laplacian on a mesh without obtuse angles, $A$ is an M-matrix with zero row sums at interior nodes, so Gershgorin's theorem applied to $D^{-1}A$ gives $\lambda_{\max}\le\max_i\sum_j|a_{ij}|/a_{ii}=2$: every $\omega\le1$ is stable, and for $\omega\le1$ the update is a convex combination of neighbouring values, so the pseudo-time velocity satisfies a discrete maximum principle. Elasticity is a vector problem without a maximum principle. Its rows contain the coupling to the other component and off-diagonal entries of both signs, so $\sum_j|a_{ij}|/a_{ii}$ exceeds $2$, the Gershgorin bound is larger, and no choice of $\omega$ makes the update a convex combination: the pseudo-time velocity can exceed the wall speed slightly, as the exact elasticity solution can.
+
+\textbf{Measured on the airfoil mesh.} Table~\ref{tab:lmax} gives $\lambda_{\max}(D^{-1}A)$ on the initial airfoil mesh (23{,}568 triangles, all tagged boundary nodes Dirichlet, $\gamma_e=1$, $\lambda=1$, $\mu=0.35$), computed with a sparse eigenvalue solver on $D^{-1/2}AD^{-1/2}$.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lcccc}
+\toprule
+operator & $\lambda_{\max}(D^{-1}A)$ & stable for & Gershgorin bound & guaranteed for \\
+\midrule
+Laplacian (P1) & 1.63 & $\omega<1.23$ & 2.00 & $\omega<1.00$ \\
+linear elasticity (P1) & 2.39 & $\omega<0.84$ & 3.43 & $\omega<0.58$ \\
+\bottomrule
+\end{tabular}
+\caption{Spectral radius of the Jacobi-scaled operator on the initial airfoil mesh, $\gamma_e=1$.}
+\label{tab:lmax}
+\end{table}
+
+For elasticity, $\omega=1$ is unstable from the first step, whereas for the Laplacian it was stable on the initial mesh and failed only after strong deformation. With $\omega=1/2$ the margin is a factor $1.68$ (Laplacian: $2.46$), and $\omega=1/2$ lies inside the range guaranteed by the Gershgorin bound on this mesh. Three effects reduce the margin further:
+\begin{itemize}[nosep]
+\item \emph{Deformation.} $D$ is built once on the initial mesh while $A$ uses the current geometry; $\lambda_{\max}$ drifts as elements distort, the effect that made $\omega=1$ fail for the Laplacian in the extreme rod case.
+\item \emph{Poisson ratio.}\heur\ The coupling terms scale with $\lambda$; as $\lambda/\mu$ grows ($\nu\to1/2$), the off-diagonal part grows relative to the diagonal and so does $\lambda_{\max}$. The values above are for $\nu=0.37$; a larger $\lambda/\mu$ needs a smaller $\omega$.
+\item \emph{$\gamma$ scaling.} Scaling an element's contribution by $\gamma_e$ changes the relative weight of neighbouring rows; the table is for $\gamma_e=1$ and should be recomputed with the scaling.
+\end{itemize}
+A scaling that is stable on any mesh and for any $\lambda/\mu$ is the $\ell_1$ diagonal $d_i=\sum_j|a_{ij}|$, for which $\lambda_{\max}(D_{\ell_1}^{-1}A)\le1$ for every symmetric $A$; it can be built on the current geometry with one gather, exactly as proposed for the Laplacian, and would remove the need to choose $\omega$ for elasticity. The lag model of the Laplacian note carries over unchanged: each eigenmode of $D^{-1}A$ trails its target by $\tau_\lambda=\Delta t_{\text{call}}/(\omega\lambda)$; the smallest eigenvalues of the two operators are of the same order on the same mesh\heur, so the lag of the smooth modes is of similar size, and a smaller $\omega$ increases it in proportion.
+
+\textbf{Recommendation.} $\omega\le1/2$ for elasticity, with $\lambda_{\max}$ checked on the mesh of the case (the computation takes a minute on the host), or the $\ell_1$ diagonal.
+
+\section{Measurements on one laptop GPU}
+
+Airfoil mesh, P3, CFL $0.3$, SARK4, $T=0.05$ (173 steps), one NVIDIA RTX A1000 laptop GPU, $\lambda=1$, $\mu=0.35$, $\omega=1/2$; final minimum relative Jacobian after $t=0.05$ of heave (Table~\ref{tab:laptop}). The tolerance $10^{-8}$ was used to compare the methods; at the production tolerance $10^{-3}$ (\texttt{ABS/REL-RHS-2NORM}, Jacobi, \texttt{LAST}) the local elasticity solve took one iteration in all 49 sampled calls, uniform and with $\gamma$ scaling, as the Laplacian does. The sample is the call before each report, at intervals of $0.001$, over the first $0.05$ time units; strong deformation may need more.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lccc}
+\toprule
+method (tolerance $10^{-8}$) & loop, uniform (s) & loop, $\gamma$ scaling (s) & $\Jmin$, uniform / $\gamma$ \\
+\midrule
+\texttt{LINEARSOLVE}, no preconditioner & 15.0 & 11.2 & 0.997664 / 0.999247 \\
+\texttt{LINEARSOLVE}, Jacobi & 14.7 & 6.1 & 0.997664 / 0.999247 \\
+\texttt{LINEARSOLVELOCAL}, Jacobi & 16.9 & 6.5 & 0.997664 / 0.999247 \\
+\texttt{PSEUDOTIMELOCAL}, $\omega=1/2$ & 4.1 & 4.1 & 0.997665 / 0.999247 \\
+\bottomrule
+\end{tabular}
+\caption{Elasticity on the airfoil mesh, one laptop GPU. $\Jmin$ of \texttt{PSEUDOTIMELOCAL} differs from the solve by $1.3\times10^{-6}$ (uniform) and $1.5\times10^{-7}$ ($\gamma$).}
+\label{tab:laptop}
+\end{table}
+
+On one GPU the reductions are cheap, so \texttt{LINEARSOLVELOCAL} is not faster than the gathered solve; its gain is on several ranks, as for the Laplacian. Two ranks on the same GPU reproduce the one-rank results ($\Jmin$ within $4\times10^{-10}$ for the solves and $10^{-12}$ for the pseudo-time step), with loops of $14.0$\,s (\texttt{LINEARSOLVE}), $12.3$\,s (\texttt{LINEARSOLVELOCAL}) and $4.8$\,s (\texttt{PSEUDOTIMELOCAL}) with $\gamma$ scaling. At tolerance $10^{-3}$ the elasticity loop is about 5\% longer than the Laplacian one ($5.7$ against $5.5$\,s): the coupled element operator needs four reference contractions per field instead of three. For the same motion, $\gamma$ scaling raises $\Jmin$ from $0.99766$ to $0.99925$; the stiffness-weighted Laplacian gives $0.99886$.
+
+\section{Open items}
+
+\begin{itemize}[nosep]
+\item $\lambda_{\max}(D^{-1}A)$ for elasticity on the fine rod mesh, with and without $\gamma$ scaling, before the extreme case;
+\item MareNostrum runs of the extreme rod case with \texttt{LINEARSOLVE}, \texttt{LINEARSOLVELOCAL} and \texttt{PSEUDOTIMELOCAL} for elasticity, with and without $\gamma$ scaling, and the comparison with the Laplacian;
+\item a count of all solver iterations over a run (the diagnostics report only the call before each report);
+\item the $\ell_1$ diagonal for elasticity, which removes the choice of $\omega$;
+\item a case with a traction-free boundary, the only case where the corrected cross terms change the result;
+\item the advection solver: its lifting kernels take no $\gamma$ (Laplacian and elasticity), so it refuses \texttt{[MDS LINEAR ELASTIC GAMMA SCALING] TRUE}, and its Laplacian lifting ignores the stiffness weighting of the operator.
+\end{itemize}
+
+\end{document}

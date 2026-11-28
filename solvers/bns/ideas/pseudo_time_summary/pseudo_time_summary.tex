@@ -1,0 +1,112 @@
+% ---------------------------------------------------------------------------
+% Two-page summary of the pseudo-time grid velocity: method, stability, lag,
+% results. Condensed from ../pseudo_time_grid_velocity/.
+% One paragraph per line (Overleaf). Build: pdflatex x2.
+% ---------------------------------------------------------------------------
+\documentclass[10pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage[margin=2.0cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\titlespacing*{\section}{0pt}{1.0ex plus .3ex}{0.5ex}
+\setlength{\parskip}{0.35ex}
+\setlist{nosep,leftmargin=1.4em}
+
+\newcommand{\bv}{\mathbf{v}}
+\newcommand{\bb}{\mathbf{b}}
+\newcommand{\Jmin}{\mathcal{J}_{\min}}
+
+\begin{document}
+
+\begin{center}
+{\Large\bfseries A pseudo-time grid velocity for moving-mesh Galerkin--Boltzmann simulations}\\[3pt]
+{\normalsize One explicit relaxation step per Runge--Kutta stage instead of a linear solve}\\[3pt]
+{\small Summary, November 2026}
+\end{center}
+
+\section{Problem}
+
+The Galerkin--Boltzmann (BNS) solver in libParanumal runs on moving triangular meshes in arbitrary Lagrangian--Eulerian (ALE) form, with explicit SARK4 time integration on GPUs. The grid velocity is not prescribed: in every Runge--Kutta stage, each component $u$ of it solves a stiffness-weighted Laplace problem on a continuous P1 companion mesh,
+\begin{equation}
+-\nabla\cdot(\gamma\nabla u)=0 \text{ in }\Omega,\qquad u=g \text{ on the walls},
+\end{equation}
+where $g$ is the prescribed wall velocity and $\gamma$ an element-wise stiffness that protects the small elements next to the wall. Only Dirichlet boundary conditions are used. Discretised, this is $A\bv=\bb$ per direction. Because the grid velocity changes little between stages, Jacobi-preconditioned CG started from the previous solution converges in one iteration. That iteration is still expensive on several GPUs: two operator applications, each with a gather--scatter exchange, and three or four global reductions, each a device--host synchronisation and an MPI reduction. On four H100 GPUs (MareNostrum~5), this mesh-velocity call took about two thirds of the whole time loop. The cost is synchronisation, not arithmetic.
+
+\section{Method}
+
+Introduce a pseudo-time $s$ whose steady state is the elliptic problem. The Galerkin form is $M\,d\bv/ds=\bb-A\bv$. The residual $\bb-A\bv$ is an integrated (dual) quantity and must be mapped back to nodal values by the inverse of some symmetric positive definite matrix; every such matrix gives the same steady state, so the choice is a preconditioning choice. The consistent mass matrix would need a linear solve. Lumping it and letting every node take its own largest stable pseudo-time step, $\Delta s_i\sim\omega h_i^2/\gamma_i$ (local time stepping), gives the Jacobi scaling $\omega D^{-1}$ with $D=\mathrm{diag}(A)$. One forward Euler step per Runge--Kutta stage is then
+\begin{equation}
+\bv \leftarrow \bv + \omega\,D^{-1}\big(\bb - A\bv\big).
+\label{eq:step}
+\end{equation}
+The first call solves $A\bv=\bb$ to convergence; every later call takes one step \eqref{eq:step}, warm-started from the previous stage. The wall values are overwritten with $g$ after every step, so the wall moves exactly as prescribed.
+
+\textbf{Implementation.} The grid velocity is kept in element-local storage (one value per element node, both directions interleaved). One kernel writes $g$ on the wall nodes and computes the element residuals $-A_K\bv_K$, which then include the boundary lifting; one gather--scatter assembles $\bb-A\bv$ at every copy of every node; one kernel applies the update. Every copy receives the same residual and the same $D^{-1}$, so the field stays continuous. Cost per stage: one operator application, one exchange, no reduction. For a fair comparison, the linear solve was rewritten in the same storage with both directions sharing every exchange and reduction (identical iterates to the original solve).
+
+\section{Stability}
+
+With a fixed target, the error obeys $\mathbf e^{k+1}=(I-\omega D^{-1}A)\,\mathbf e^k$, so the step is stable if and only if
+\begin{equation}
+\omega\,\lambda_{\max}(D^{-1}A) < 2 .
+\end{equation}
+If $A$ is an M-matrix (P1 elements without obtuse angles), Gershgorin gives $\lambda_{\max}\le2$, so $\omega\le1$ is stable, and for $\omega\le1$ the update is a convex combination of neighbouring values: the pseudo-time velocity obeys the same discrete maximum principle as the exact one and never exceeds the wall speed. Two caveats: $D$ is built once on the initial mesh while $A$ uses the current geometry, and strong deformation creates obtuse angles, so $\lambda_{\max}$ drifts. In a long run with extreme deformation, $\omega=1$ matched the linear solve until $t\approx7$ and then produced negative Jacobians; $\omega=1/2$ completed the run. A scaling that is stable on any mesh is the $\ell_1$ diagonal $d_i=\sum_K\sum_j|a^K_{ij}|$, which gives $\lambda_{\max}\le1$ for every element shape and can be rebuilt on the current geometry with one gather. The step contains no flow time step: its stability is independent of the flow CFL number.
+
+\section{The lag}
+
+The step is a tracking method, not a solver. Let $\bv_*$ be the exact grid velocity, $\mathbf e=\bv-\bv_*$, and $\boldsymbol\delta=\bv_*^{k+1}-\bv_*^k$ the change of the target per call. For an eigenmode $\lambda$ of $D^{-1}A$,
+\begin{equation}
+e^{k+1}=(1-\omega\lambda)\,(e^k-\delta) \;\Longrightarrow\; e_\infty\approx-\tau_\lambda\,\partial_t v_*,\qquad \tau_\lambda=\frac{\Delta t_{\text{call}}}{\omega\lambda}.
+\end{equation}
+Each mode follows its target as a first-order low-pass filter: the interior mesh is the harmonic mesh delayed by $\tau_\lambda$. Local modes ($\lambda\sim1$) lag by one call. The smoothest mode has $\lambda_{\min}\sim N^{-2}$ ($N$ elements across the domain), so $\tau\sim N^2\Delta t_{\text{call}}/\omega$, of order one time unit on our fine mesh (estimate).
+\begin{itemize}
+\item \emph{No consistency error}: the wall velocity is exact and the mesh is moved with the same velocity the flow uses, so the geometric conservation law holds; in ALE the interior velocity is free as long as the mesh is valid.
+\item \emph{Bounded}: the position error is about $\tau\,\Delta v_*$, periodic for periodic motion; there is no growing drift.
+\item \emph{Harmless where it lands} (heuristic): the slow modes minimise the $\gamma$-weighted gradient energy, so their strain goes to the soft far-field elements, not the stiff wall elements.
+\item \emph{Vanishes with the time step}: $\tau\propto\Delta t$, so the mesh path converges to the harmonic one at first order as $\Delta t\to0$; a loosely converged linear solve has an error bounded by its tolerance instead, which does not shrink.
+\item \emph{Risk}: motion fast compared with $\tau$ (impulsive start, $\Omega\tau\gtrsim1$), where the far field barely moves and the deformation concentrates near the wall; much finer meshes move towards this regime.
+\end{itemize}
+Remedies at one exchange per stage: a momentum term $\beta(\bv^k-\bv^{k-1})$ (second-order Richardson, the damped-wave form), which makes $\tau$ scale with $N$ instead of $N^2$; and, for prescribed rigid motion, relaxing only the unit fields $\boldsymbol\varphi_j$ and scaling them by the known amplitudes, $\bv_*=\sum_j a_j(t)\boldsymbol\varphi_j$. Extra steps per stage reduce $\tau$ by $m$ (Jacobi) or about $m^2$ (Chebyshev) at $m$ exchanges.
+
+\section{Results}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{rod_domain.png}
+\caption{Flexible-rod test case. (a) A square of side $D=1$ at the origin with a rod of length $4$ and thickness $0.2$ attached to its downstream face, in a uniform stream $U=0.1$; physical domain $\Omega=[-5,10]\times[-5,5]$ surrounded by a PML of width 2. The grid velocity is prescribed on $\Gamma_{\mathrm{rod}}$ and zero on $\Gamma_{\mathrm{sq}}$ and $\Gamma_{\mathrm{pml}}$; the PML mesh does not move. (b) Mesh near the square and the rod, refined toward both (89{,}963 triangles in total, 12{,}488 in the PML). The rod moves vertically with $g_y=A\,\tfrac{x-x_r}{4}\,2\pi f\cos(2\pi ft)$, $A=1.5$, $f=0.01$, $x_r=0.5$; dashed: its position at $t=10$, tip displacement $A\sin(2\pi f\cdot10)\approx0.88$.}
+\label{fig:domain}
+\end{figure}
+
+Flexible rod with PML, fine mesh (89{,}963 triangles), extreme deformation, P3, SARK4, $T=10$ (39{,}284 steps, 157{,}540 mesh-velocity calls), four H100 GPUs, $\omega=1/2$:
+
+\begin{center}\small
+\begin{tabular}{lccccc}
+\toprule
+method & time loop (s) & mesh velocity, synced (ms/call) & share of loop (est.) & $\Jmin$ \\
+\midrule
+linear solve, gathered (original) & 158.3 & 0.719 & 67\% & 0.621970 \\
+linear solve, element-local & 88.5 & 0.261 & 42\% & 0.621970 \\
+pseudo-time, gathered & 111.4 & 0.414 & 54\% & 0.622384 \\
+pseudo-time, element-local & 59.5 & 0.081 & 13\% & 0.622384 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The flow part is the same in all runs (about 52\,s). Same storage, pseudo-time against linear solve: time loop $1.5\times$ shorter, call $3.2\times$; against the original solve: $2.7\times$. The remaining mesh-velocity time is close to the latency floor of one exchange; the flow solver is now 87\% of the loop. Accuracy: the flow-solution norms at $T=10$ agree to a relative $5\times10^{-11}$. On a short rod test against a tightly converged reference, the pseudo-time step was closer in $\Jmin$ ($3.7\times10^{-4}$) than the production solve at tolerance $10^{-3}$ ($9.2\times10^{-3}$).
+
+\section{Summary}
+
+The step belongs to a known family of mesh-motion methods, $P\dot\bv=\bb-A\bv$. Spring-analogy methods relax an edge-spring Laplacian with Jacobi sweeps every time step; Leprevost et al.\ \cite{leprevost} integrate a damped wave equation for the grid velocity explicitly (the second-order variant, subcycled 40--500 times per implicit fluid step); Busto, Dumbser and R\'io-Mart\'in \cite{busto} take one implicit Euler step of a heat equation from the fluid velocity, which still requires a solve. Ours is the explicit, Jacobi-scaled, zero-inertia member, with one step per stage of an explicit flow solver, where no subcycling is needed. 
+% Next: force histories of a plunging airfoil (linear solve against pseudo-time, CFL ladder 0.6 to 0.075, which also tests $\tau\propto\Delta t$); the $\ell_1$ scaling and the momentum step; a higher-Reynolds-number case.
+
+\begin{thebibliography}{2}\small
+\bibitem{leprevost} A.~Leprevost, V.~Faucher, M.~A.~Puscas, A computationally efficient dynamic grid motion approach for arbitrary Lagrange--Euler simulations, \emph{Fluids} 8 (2023) 156.
+\bibitem{busto} S.~Busto, M.~Dumbser, L.~R\'io-Mart\'in, An arbitrary-Lagrangian-Eulerian hybrid finite volume/finite element method on moving unstructured meshes for the Navier--Stokes equations, \emph{Appl.\ Math.\ Comput.} 437 (2023) 127539.
+\end{thebibliography}
+
+\end{document}
