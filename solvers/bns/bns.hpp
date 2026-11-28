@@ -158,6 +158,7 @@ public:
   kernel_t cgResidualKernel, cgInitNormsKernel, cgPreconDotKernel;
   kernel_t cgAxKernel, cgDotKernel, cgUpdateKernel, cgCopyKernel;
   int MoveMeshLinearLocal(deviceMemory<dfloat>& o_rhsX, const dfloat T);
+  int MoveMeshLinearLocalLinElastic(deviceMemory<dfloat>& o_rhsX, const dfloat T);
   void CgReduce(const int K, dfloat* out);
 
   dfloat mdsTOL, mdsLambda, mdsMu;

@@ -135,7 +135,9 @@ void bns_t::MoveMesh(deviceMemory<dfloat>& o_Vx, deviceMemory<dfloat>& o_rhsX,
     // LINEARSOLVELOCAL: combined element-local PCG solve, which also writes
     // o_rhsX; the velocity interpolation follows the switch
     if (mdsLinearLocal) {
-      solver_max_iter = MoveMeshLinearLocal(o_rhsX, T);
+      solver_max_iter = mdsSolver.deform_linElastic
+                      ? MoveMeshLinearLocalLinElastic(o_rhsX, T)
+                      : MoveMeshLinearLocal(o_rhsX, T);
       break;
     }
 
@@ -341,8 +343,18 @@ void bns_t::MoveMesh(deviceMemory<dfloat>& o_Vx, deviceMemory<dfloat>& o_rhsX,
                 o_vzL);
 
     // o_vxL, o_vyL now hold the converged velocity with the boundary data
-    if (packPseudoLocal)
-      pseudoLocalPackKernel(meshN1.Nelements*meshN1.Np, o_vxL, o_vyL, o_vPseudoL);
+    if (packPseudoLocal) {
+      if (mdsSolver.deform_laplace) {
+        pseudoLocalPackKernel(meshN1.Nelements*meshN1.Np, o_vxL, o_vyL, o_vPseudoL);
+      } else {
+        /* LINEARELASTIC: the converged start came from the coupled solve
+           above; o_vxL is already interleaved [element][node][field] */
+        o_vPseudoL.copyFrom(o_vxL, 2*meshN1.Nelements*meshN1.Np);
+        if (mesh.rank==0)
+          printf("MDS: pseudo-time converged start, %d iterations\n", solver_max_iter);
+        mdsPseudoStarted = 1;
+      }
+    }
 
     break;
 
@@ -436,17 +448,35 @@ void bns_t::MoveMeshPseudoLocal(deviceMemory<dfloat>& o_rhsX, const dfloat T){
   solver_max_iter = 0; // no linear solve after the converged start
 
   // g(T) onto the masked nodes of v, and r = -A_K v per element (unassembled)
-  pseudoLocalResidualKernel(meshN1.Nelements,
-                            T,
-                            meshN1.o_x,
-                            meshN1.o_y,
-                            meshN1.o_z,
-                            mdsSolver.o_mapB,
-                            meshN1.o_ggeo,
-                            meshN1.o_S,
-                            mdsSolver.o_gamma,
-                            o_vPseudoL,
-                            o_rPseudoL);
+  if (mdsSolver.deform_linElastic) {
+    // LINEARELASTIC: coupled elasticity operator (alePseudoLocalResidualLinElastic)
+    pseudoLocalResidualKernel(meshN1.Nelements,
+                              T,
+                              meshN1.o_x,
+                              meshN1.o_y,
+                              meshN1.o_z,
+                              mdsSolver.o_mapB,
+                              meshN1.o_wJ,
+                              meshN1.o_vgeo,
+                              meshN1.o_Se,
+                              mdsLambda,
+                              mdsMu,
+                              mdsSolver.o_gamma,
+                              o_vPseudoL,
+                              o_rPseudoL);
+  } else {
+    pseudoLocalResidualKernel(meshN1.Nelements,
+                              T,
+                              meshN1.o_x,
+                              meshN1.o_y,
+                              meshN1.o_z,
+                              mdsSolver.o_mapB,
+                              meshN1.o_ggeo,
+                              meshN1.o_S,
+                              mdsSolver.o_gamma,
+                              o_vPseudoL,
+                              o_rPseudoL);
+  }
 
   // assemble: r <- G^T G r, both fields at once (masked nodes skipped)
   mdsSolver.ogsMasked.GatherScatter(o_rPseudoL, 2, ogs::Add, ogs::Sym);
@@ -591,4 +621,99 @@ int bns_t::MoveMeshLinearLocal(deviceMemory<dfloat>& o_rhsX, const dfloat T){
   cgCopyKernel(N, o_cgU, o_rhsX);
 
   return std::max(it[0], it[1]);
+}
+
+/* [MESH VELOCITY METHOD] LINEARSOLVELOCAL with [MDS DEFORMATION METHOD]
+   LINEARELASTIC: the LINEARSOLVE solve of the coupled elasticity system
+   (PCG with the JACOBI or no preconditioner, initial guess LAST, tolerance
+   mdsTOL and the same stopping criterion, as linearSolverPCG.cpp on the
+   gathered dofs of both fields) in element-local storage. Unlike the
+   LAPLACIAN variant there is one system, so one alpha, one beta and one
+   stopping test; the per-field partial sums of the shared reduction kernels
+   are added. Gather-scatters and reductions per call:
+
+     setup of the solve: 1 gather-scatter (residual and rhs, K=4),
+                         1 reduction (|r|^2, |b|^2)
+     per iteration:      1 gather-scatter (A p, K=2),
+                         3 reductions (r.z, p.Ap, r.r)                      */
+int bns_t::MoveMeshLinearLocalLinElastic(deviceMemory<dfloat>& o_rhsX, const dfloat T){
+
+  const dlong N = meshN1.Nelements*meshN1.Np;
+  const int maxIter = 5000;   // as LINEARSOLVE in bns_t::MoveMesh
+  const int rhs2norm = mdsSettings.compareSetting("LINEAR SOLVER STOPPING CRITERION",
+                                                  "ABS/REL-RHS-2NORM");
+
+  // g(T) onto the masked nodes of u; rb = (-A_K u, -A_K g) per element
+  cgResidualKernel(meshN1.Nelements,
+                   T,
+                   meshN1.o_x,
+                   meshN1.o_y,
+                   meshN1.o_z,
+                   mdsSolver.o_mapB,
+                   meshN1.o_wJ,
+                   meshN1.o_vgeo,
+                   meshN1.o_Se,
+                   mdsLambda,
+                   mdsMu,
+                   mdsSolver.o_gamma,
+                   o_cgU,
+                   o_cgRB);
+
+  // assemble: r = b - A x and b
+  mdsSolver.ogsMasked.GatherScatter(o_cgRB, 4, ogs::Add, ogs::Sym);
+
+  // r (K=2) and |r|^2 = |r_u|^2 + |r_v|^2, |b|^2 = |b_u|^2 + |b_v|^2
+  dfloat s4[4];
+  cgInitNormsKernel(N, cgNblocks, o_cgW, o_cgRB, o_cgR, o_cgPartial);
+  CgReduce(4, s4);
+
+  dfloat rdotr = s4[0] + s4[1];
+  const dfloat bdotb = s4[2] + s4[3];
+  const dfloat TOL = rhs2norm ? std::max(mdsTOL*mdsTOL*bdotb, mdsTOL*mdsTOL)
+                              : std::max(mdsTOL*mdsTOL*rdotr, mdsTOL*mdsTOL);
+
+  dfloat rdotz1 = 0.0, rdotz2 = 0.0;
+  int it = 0;
+
+  for (int iter=0;iter<maxIter;++iter) {
+
+    // exit if the tolerance is reached, taking at least one step
+    if (((it==0) && (rdotr==0.0)) || ((it>0) && (rdotr<=TOL))) break;
+
+    // z = M^{-1} r and r.z
+    dfloat rz[2];
+    cgPreconDotKernel(N, cgNblocks, o_cgW, o_pseudoInvDiagL, o_cgR, o_cgZ, o_cgPartial);
+    CgReduce(2, rz);
+
+    rdotz2 = rdotz1;
+    rdotz1 = rz[0] + rz[1];
+    const dfloat beta = (it==0) ? 0.0 : rdotz1/rdotz2;
+
+    // p = z + beta p, Ap = A p (assembled), p.Ap
+    cgAxKernel(meshN1.Nelements, beta,
+               meshN1.o_wJ, meshN1.o_vgeo, meshN1.o_Se,
+               mdsLambda, mdsMu, mdsSolver.o_gamma,
+               o_cgZ, o_cgP, o_cgAp);
+    mdsSolver.ogsMasked.GatherScatter(o_cgAp, 2, ogs::Add, ogs::Sym);
+
+    dfloat pAp[2];
+    cgDotKernel(N, cgNblocks, o_cgW, o_cgP, o_cgAp, o_cgPartial);
+    CgReduce(2, pAp);
+
+    const dfloat alpha = rdotz1/(pAp[0] + pAp[1]);
+
+    // u += alpha p, r -= alpha Ap (same alpha for both fields), r.r
+    dfloat rr[2];
+    cgUpdateKernel(N, cgNblocks, alpha, alpha,
+                   o_cgW, o_cgP, o_cgAp, o_cgU, o_cgR, o_cgPartial);
+    CgReduce(2, rr);
+
+    rdotr = rr[0] + rr[1];
+    it++;
+  }
+
+  // solution (with the Dirichlet data) into o_rhsX
+  cgCopyKernel(N, o_cgU, o_rhsX);
+
+  return it;
 }

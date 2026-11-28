@@ -109,6 +109,7 @@ SOFTWARE.
                                         @restrict const  dfloat *  MM,
                                         const dfloat lambda,
                                         const dfloat mu,
+                                        @restrict const  dfloat  *  gamma, // element stiffness (1 if not scaled)
                                         @restrict const  dfloat  *  q,
                                         @restrict dfloat  *  Aq){
 
@@ -178,21 +179,27 @@ SOFTWARE.
 
           const dlong id = n*p_Nfields + element*p_Np*p_Nfields;
 
-          dfloat ddx_dudx = rx*rx*qrr_u + rx*sx*(qrs_u+qsr_u) + sx*sx*qss_u;
-          dfloat ddy_dudy = ry*ry*qrr_u + ry*sy*(qrs_u+qsr_u) + sy*sy*qss_u;
-          dfloat ddx_dvdy = rx*ry*qrr_v + ry*sx*qrs_v + sy*rx*qsr_v + sx*sy*qss_v;
-          dfloat ddy_dvdx = rx*ry*qrr_v + rx*sy*qrs_v + sx*ry*qsr_v + sx*sy*qss_v;
+          /* K_ab q = sum_k int d_a phi_n d_b phi_k q_k, a: test, b: trial;
+             Se holds the reference matrices as [test][trial] (rr, rs, sr, ss) */
+          const dfloat Kxx_u = rx*rx*qrr_u + rx*sx*(qrs_u+qsr_u) + sx*sx*qss_u;
+          const dfloat Kyy_u = ry*ry*qrr_u + ry*sy*(qrs_u+qsr_u) + sy*sy*qss_u;
+          const dfloat Kxy_u = rx*ry*qrr_u + rx*sy*qrs_u + sx*ry*qsr_u + sx*sy*qss_u;
+          const dfloat Kyx_u = rx*ry*qrr_u + ry*sx*qrs_u + sy*rx*qsr_u + sx*sy*qss_u;
 
-          // ddx((lambda+2mu)dudx + lambda*dvdy) + ddy(mu*dudy + mu*dvdx)
-          Aq[id+0] = J * ((lambda+2*mu)*ddx_dudx + mu*ddy_dudy + lambda*ddx_dvdy + mu*ddy_dvdx);
+          const dfloat Kxx_v = rx*rx*qrr_v + rx*sx*(qrs_v+qsr_v) + sx*sx*qss_v;
+          const dfloat Kyy_v = ry*ry*qrr_v + ry*sy*(qrs_v+qsr_v) + sy*sy*qss_v;
+          const dfloat Kxy_v = rx*ry*qrr_v + rx*sy*qrs_v + sx*ry*qsr_v + sx*sy*qss_v;
+          const dfloat Kyx_v = rx*ry*qrr_v + ry*sx*qrs_v + sy*rx*qsr_v + sx*sy*qss_v;
 
-          dfloat ddx_dudy = ry*rx*qrr_u + ry*sx*qrs_u + sy*rx*qsr_u + sy*sx*qss_u;
-          dfloat ddy_dudx = rx*ry*qrr_u + rx*sy*qrs_u + sx*ry*qsr_u + sx*sy*qss_u;
-          dfloat ddx_dvdx = rx*rx*qrr_v + rx*sx*(qrs_v+qsr_v) + sx*sx*qss_v;
-          dfloat ddy_dvdy = ry*ry*qrr_v + ry*sy*(qrs_v+qsr_v) + sy*sy*qss_v;
-
-          // ddx(mu*dudy+mu*dvdx) + ddy((lambda+2mu)dvdy+lambda*dudx)
-          Aq[id+1] = J * (mu*ddx_dudy + mu * ddx_dvdx + (lambda+2*mu)*ddy_dvdy + lambda*ddy_dudx);          
+          /* isotropic linear elasticity, sigma = lambda tr(eps) I + 2 mu eps,
+             scaled by gamma_e (1 without [LINEAR ELASTIC GAMMA SCALING]):
+               u: int sigma_xx d_x phi + sigma_xy d_y phi
+               v: int sigma_xy d_x phi + sigma_yy d_y phi
+             (the cross terms had lambda and mu interchanged before, which made
+             the operator indefinite for lambda > mu)                         */
+          const dfloat gJ = gamma[element]*J;
+          Aq[id+0] = gJ*((lambda+2*mu)*Kxx_u + mu*Kyy_u + lambda*Kxy_v + mu*Kyx_v);
+          Aq[id+1] = gJ*(lambda*Kyx_u + mu*Kxy_u + mu*Kxx_v + (lambda+2*mu)*Kyy_v);
         }
       }
     }

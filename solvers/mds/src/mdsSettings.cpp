@@ -41,13 +41,8 @@ void mdsAddRunSettings(settings_t& settings) {
                       "data/mdsTest2D.h",
                       "Boundary and Initial conditions header");
 
-  settings.newSetting("LAMBDA",
-                      "1.0",
-                      "First Lame Parameter");
-
-  settings.newSetting("MU",
-                      "0.35",
-                      "Second Lame Parameter");
+  /* LAMBDA and MU are registered in mdsAddSettings, so that solvers which
+     embed mds read them as [MDS LAMBDA] and [MDS MU].                       */
 
   settings.newSetting("OUTPUT TO FILE",
                       "FALSE",
@@ -69,6 +64,19 @@ void mdsAddSettings(settings_t& settings,
                       "LAPLACIAN",
                       "Type of Finite Element Discretization",
                       {"LAPLACIAN", "LINEARELASTIC"});
+
+  settings.newSetting(prefix+"LAMBDA",
+                      "1.0",
+                      "First Lame parameter (LINEARELASTIC)");
+
+  settings.newSetting(prefix+"MU",
+                      "0.35",
+                      "Second Lame parameter, shear modulus (LINEARELASTIC)");
+
+  settings.newSetting(prefix+"LINEAR ELASTIC GAMMA SCALING",
+                      "FALSE",
+                      "LINEARELASTIC: scale lambda and mu per element by the stiffness gamma_e of the LAPLACIAN deformation (TRUE), or use them uniformly (FALSE)",
+                      {"TRUE", "FALSE"});
 
   settings.newSetting(prefix+"LINEAR SOLVER",
                       "PCG",
@@ -112,8 +120,13 @@ void mdsSettings_t::report() {
     std::cout << "mds Settings:\n\n";
     reportSetting("DATA FILE");
 
-    reportSetting("LAMBDA");
     reportSetting("DISCRETIZATION");
+    reportSetting("DEFORMATION METHOD");
+    if (compareSetting("DEFORMATION METHOD","LINEARELASTIC")) {
+      reportSetting("LAMBDA");
+      reportSetting("MU");
+      reportSetting("LINEAR ELASTIC GAMMA SCALING");
+    }
     reportSetting("LINEAR SOLVER");
     reportSetting("LINEAR SOLVER STOPPING CRITERION");
     reportSetting("SOLVER TOLERANCE");

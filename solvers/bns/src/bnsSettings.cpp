@@ -145,6 +145,12 @@ void bnsSettings_t::report() {
     reportSetting("MOVEMESH TIMING");
     reportSetting("REPORT FORCES");
     reportSetting("OUTPUT FILE NAME");
+    reportSetting("MDS DEFORMATION METHOD");
+    if (compareSetting("MDS DEFORMATION METHOD","LINEARELASTIC")) {
+      reportSetting("MDS LAMBDA");
+      reportSetting("MDS MU");
+      reportSetting("MDS LINEAR ELASTIC GAMMA SCALING");
+    }
   }
 }
 

@@ -24,6 +24,21 @@ SOFTWARE.
 
 */
 
+/* Dirichlet lifting for the LINEARELASTIC mesh-velocity solve:
+     rhs -= gamma_e A_K q_B,   q_B = boundary data at nodes with bc > 0,
+   with A_K the element operator of mdsPartialAxLinElasticTri2D (isotropic
+   linear elasticity, lambda and mu scaled by gamma_e, which is 1 without
+   [MDS LINEAR ELASTIC GAMMA SCALING]). rhs is interleaved [element][node]
+   [field] (p_Nfields = 2). p_NblockV elements per thread block, one thread
+   per node, as aleRhsLaplaceTri2D; the previous version (one element per
+   block with p_Nmax threads) is kept in bnsAleRhsLinElasticTri2D_orig.okl.
+   Nodes with bc>0 are face nodes, so loading q_B per volume node gives the
+   same q_B as the old face-node loop.
+
+   K_ab q = sum_k int d_a phi_n d_b phi_k q_k (a: test, b: trial) from the
+   reference contractions with Se ([test][trial]: rr, rs, sr, ss):
+     (A q)_u = gJ [ (l+2m) Kxx u + m Kyy u + l Kxy v + m Kyx v ]
+     (A q)_v = gJ [ l Kyx u + m Kxy u + m Kxx v + (l+2m) Kyy v ]           */
 @kernel void aleRhsLinElasticTri2D(const dlong Nelements,
                         @restrict const  dfloat *  wJ,
                         @restrict const  dfloat *  ggeo,
@@ -43,65 +58,44 @@ SOFTWARE.
                         @restrict dfloat        *  rhsy,
                         @restrict dfloat        *  rhsz) {
 
-  for(int e=0;e<Nelements;e++;@outer(0)){
+  for(dlong eo=0;eo<Nelements;eo+=p_NblockV;@outer(0)){
+    @shared dfloat s_qu[p_NblockV][p_Np];
+    @shared dfloat s_qv[p_NblockV][p_Np];
 
-    @shared dfloat s_q[p_Nfields][p_Np];
+    for(int es=0;es<p_NblockV;++es;@inner(1)){
+      for(int n=0;n<p_Np;++n;@inner(0)){
+        const dlong e = eo+es;
+        if(e<Nelements){
+          const dlong id = n + e*p_Np;
+          const int bc = mapB[id];
 
-    for(int n=0;n<p_Nmax;++n;@inner(0)){
-      if(n<p_Np){
-        for(int fld=0;fld<p_Nfields;fld++){
-          s_q[fld][n]=0.;
+          dfloat mxP=0., myP=0.;
+          if(bc>0) {
+            bnsMeshBoundary2D(bc, t, x[id], y[id], &mxP, &myP);
+          }
+          s_qu[es][n] = mxP;
+          s_qv[es][n] = myP;
         }
       }
     }
 
-    for(int n=0;n<p_Nmax;++n;@inner(0)){
-      if(n<p_NfacesNfp){
-        const int id  = n + e*p_Nfaces*p_Nfp;
-        const int idM = vmapM[id];
-        const int nid = idM%p_Np;
+    for(int es=0;es<p_NblockV;++es;@inner(1)){
+      for(int n=0;n<p_Np;++n;@inner(0)){
+        const dlong e = eo+es;
+        if(e<Nelements){
+          const dlong vid = e*p_Nvgeo;
+          const dfloat rx = vgeo[vid + p_RXID];
+          const dfloat ry = vgeo[vid + p_RYID];
+          const dfloat sx = vgeo[vid + p_SXID];
+          const dfloat sy = vgeo[vid + p_SYID];
 
+          dfloat qrr_u = 0., qrs_u = 0., qsr_u = 0., qss_u = 0.;
+          dfloat qrr_v = 0., qrs_v = 0., qsr_v = 0., qss_v = 0.;
 
-        dfloat mxP=0, myP=0;
-
-        const int bc = mapB[idM];
-        if(bc>0) {
-          bnsMeshBoundary2D(bc, t, x[idM], y[idM], 
-                                  &mxP, &myP);
-        }
-
-        s_q[0][nid] = mxP;
-        s_q[1][nid] = myP;
-      }
-    }
-
-    for(int n=0;n<p_Nmax;++n;@inner(0)){
-      if(n<p_Np){
-        //volume Dirichlet data
-        const int vid = e*p_Nvgeo;
-
-        const dfloat rx = vgeo[vid + p_RXID];
-        const dfloat ry = vgeo[vid + p_RYID];
-        const dfloat sx = vgeo[vid + p_SXID];
-        const dfloat sy = vgeo[vid + p_SYID];
-        const dfloat J   = wJ[e];
-
-        // contributions for u
-        dfloat qrr_u = 0.;
-        dfloat qrs_u = 0.;
-        dfloat qsr_u = 0.;
-        dfloat qss_u = 0.;
-
-        // contributions for v
-        dfloat qrr_v = 0.;
-        dfloat qrs_v = 0.;
-        dfloat qsr_v = 0.;
-        dfloat qss_v = 0.;
-
-        #pragma unroll p_Np
+          #pragma unroll p_Np
           for (int k=0;k<p_Np;k++) {
-            dfloat qn_u = s_q[0][k];
-            dfloat qn_v = s_q[1][k];
+            const dfloat qn_u = s_qu[es][k];
+            const dfloat qn_v = s_qv[es][k];
 
             qrr_u += Se[n+k*p_Np+0*p_Np*p_Np]*qn_u;
             qrs_u += Se[n+k*p_Np+1*p_Np*p_Np]*qn_u;
@@ -114,29 +108,25 @@ SOFTWARE.
             qss_v += Se[n+k*p_Np+3*p_Np*p_Np]*qn_v;
           }
 
-        const int id = n*p_Nfields + e*p_Np*p_Nfields;
+          const dfloat Kxx_u = rx*rx*qrr_u + rx*sx*(qrs_u+qsr_u) + sx*sx*qss_u;
+          const dfloat Kyy_u = ry*ry*qrr_u + ry*sy*(qrs_u+qsr_u) + sy*sy*qss_u;
+          const dfloat Kxy_u = rx*ry*qrr_u + rx*sy*qrs_u + sx*ry*qsr_u + sx*sy*qss_u;
+          const dfloat Kyx_u = rx*ry*qrr_u + ry*sx*qrs_u + sy*rx*qsr_u + sx*sy*qss_u;
 
-        const dfloat ddx_dudx = rx*rx*qrr_u + rx*sx*(qrs_u+qsr_u) + sx*sx*qss_u;
-        const dfloat ddy_dudy = ry*ry*qrr_u + ry*sy*(qrs_u+qsr_u) + sy*sy*qss_u;
-        const dfloat ddx_dvdy = rx*ry*qrr_v + ry*sx*qrs_v + sy*rx*qsr_v + sx*sy*qss_v;
-        const dfloat ddy_dvdx = rx*ry*qrr_v + rx*sy*qrs_v + sx*ry*qsr_v + sx*sy*qss_v;
+          const dfloat Kxx_v = rx*rx*qrr_v + rx*sx*(qrs_v+qsr_v) + sx*sx*qss_v;
+          const dfloat Kyy_v = ry*ry*qrr_v + ry*sy*(qrs_v+qsr_v) + sy*sy*qss_v;
+          const dfloat Kxy_v = rx*ry*qrr_v + rx*sy*qrs_v + sx*ry*qsr_v + sx*sy*qss_v;
+          const dfloat Kyx_v = rx*ry*qrr_v + ry*sx*qrs_v + sy*rx*qsr_v + sx*sy*qss_v;
 
-        // ddx((lambda+2mu)dudx + lambda*dvdy) + ddy(mu*dudy + mu*dvdx)
-        rhsx[id+0] -= J * ((lambda+2*mu)*ddx_dudx +mu*ddy_dudy + lambda*ddx_dvdy + mu*ddy_dvdx);
-
-        const dfloat ddx_dudy = ry*rx*qrr_u + ry*sx*qrs_u + sy*rx*qsr_u + sy*sx*qss_u;
-        const dfloat ddy_dudx = rx*ry*qrr_u + rx*sy*qrs_u + sx*ry*qsr_u + sx*sy*qss_u;
-        const dfloat ddx_dvdx = rx*rx*qrr_v + rx*sx*(qrs_v+qsr_v) + sx*sx*qss_v;
-        const dfloat ddy_dvdy = ry*ry*qrr_v + ry*sy*(qrs_v+qsr_v) + sy*sy*qss_v;
-
-        // ddx(mu*dudy+mu*dvdx) + ddy((lambda+2mu)dvdy+lambda*dudx)
-        rhsx[id+1] -= J * (mu*ddx_dudy + mu * ddx_dvdx + (lambda+2*mu)*ddy_dvdy + lambda*ddy_dudx);
-    
+          const dfloat gJ = gamma[e]*wJ[e];
+          const dlong id = n*p_Nfields + e*p_Np*p_Nfields;
+          rhsx[id+0] -= gJ*((lambda+2*mu)*Kxx_u + mu*Kyy_u + lambda*Kxy_v + mu*Kyx_v);
+          rhsx[id+1] -= gJ*(lambda*Kyx_u + mu*Kxy_u + mu*Kxx_v + (lambda+2*mu)*Kyy_v);
+        }
       }
     }
-
-  } // end element loop
-}   // end kernel aleRhsTri2D
+  }
+}   // end kernel aleRhsLinElasticTri2D
 
 /* Dirichlet lifting for the Laplacian mesh-velocity solve:
    rhs -= gamma_e * S_e * q_B, with q_B the boundary data at nodes with bc>0.
@@ -220,6 +210,12 @@ SOFTWARE.
 }  // end kernel laplacian
 
 
+/* LINEARELASTIC: overwrite the solved velocity (interleaved [element][node]
+   [field], p_Nfields = 2) with the boundary data at nodes with bc>0, then
+   copy it into the vertex-velocity array rhsX ([element][field][node]).
+   One flat loop over all nodes, 256 threads per block, as aleBCLaplaceTri2D;
+   the old version (two launches with p_Np threads per block) is kept in
+   bnsAleRhsLinElasticTri2D_orig.okl.                                        */
 @kernel void aleBCLinElasticTri2D(const int Nelements,
                                   @restrict const dfloat * x,
                                   @restrict const dfloat * y,
@@ -231,34 +227,23 @@ SOFTWARE.
                                   @restrict dfloat  * qy,
                                   @restrict dfloat  * qz){
 
-  for(int e=0;e<Nelements;e++;@outer(0)){
-    for(int n=0;n<p_Np;++n;@inner(0)){
+  for(dlong id=0;id<Nelements*p_Np;++id;@tile(256,@outer(0),@inner(0))){
+    const dlong e = id/p_Np;
+    const int   n = id%p_Np;
+    const int  bc = mapB[id];
 
-      const int id  = n*p_Nfields+e*p_Np*p_Nfields;
-      const int iid = n+e*p_Np;
-      const int bc  = mapB[iid];
+    dfloat mx = qx[0 + p_Nfields*id];
+    dfloat my = qx[1 + p_Nfields*id];
 
-      dfloat mxP=0, myP=0;
-
-      if(bc>0){
-        bnsMeshBoundary2D(bc, t, x[iid], y[iid],
-                                &mxP, &myP);
-        qx[id+0] = mxP;
-        qx[id+1] = myP;
-      }
+    if(bc>0){
+      mx = 0.; my = 0.;
+      bnsMeshBoundary2D(bc, t, x[id], y[id], &mx, &my);
+      qx[0 + p_Nfields*id] = mx;
+      qx[1 + p_Nfields*id] = my;
     }
-  }
 
-  // second outer loop to change the order
-  for(int e=0;e<Nelements;e++;@outer(0)){
-    for(int n=0;n<p_Np;++n;@inner(0)){
-
-      const dlong id  = n+e*p_Np*p_Nfields;
-      const dlong iid = n*p_Nfields+e*p_Np*p_Nfields;
-
-      rhsX[id+0*p_Np] = qx[iid+0];  // X velocity
-      rhsX[id+1*p_Np] = qx[iid+1];  // Y Velocity
-    }
+    rhsX[n + 0*p_Np + e*p_Np*2] = mx;  // X velocity
+    rhsX[n + 1*p_Np + e*p_Np*2] = my;  // Y velocity
   }
 }   // end kernel aleBCLinElasticTri2D
 

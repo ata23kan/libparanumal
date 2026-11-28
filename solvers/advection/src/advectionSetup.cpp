@@ -90,8 +90,13 @@ void advection_t::Setup(platform_t& _platform, mesh_t& _mesh,
 
   mdsSettings = _settings.extractMdsSettings();
 
-  lambda = 1.0; // TODO: Why are these not coming from the settings -AA
-  mu = 0.35;    // TODO: Why are these not coming from the settings -AA
+  // Lame parameters of the LINEARELASTIC deformation: [MDS LAMBDA], [MDS MU]
+  mdsSettings.getSetting("LAMBDA", lambda);
+  mdsSettings.getSetting("MU", mu);
+  // the advection lifting kernels (advectionAleRhsTri2D.okl) take no gamma
+  LIBP_ABORT("[MDS LINEAR ELASTIC GAMMA SCALING] TRUE is not supported by the advection solver",
+             mdsSettings.compareSetting("DEFORMATION METHOD", "LINEARELASTIC") &&
+             mdsSettings.compareSetting("LINEAR ELASTIC GAMMA SCALING", "TRUE"));
 
   mdsSolver.Setup(platform, meshN1, mdsSettings,
                   lambda, mu, NBCTypes, mdsBCType);

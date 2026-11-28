@@ -72,6 +72,15 @@ void mds_t::Setup(platform_t& _platform, mesh_t& _mesh,
   BoundarySetup();
   SetupDiffusionCoefficient();
 
+  /* LINEARELASTIC: lambda and mu are multiplied by gamma_e in every element
+     operator (Ax, Dirichlet lifting, diagonal). Without [LINEAR ELASTIC GAMMA
+     SCALING] the elasticity is uniform, i.e. gamma_e = 1.                    */
+  if (deform_linElastic &&
+      !settings.compareSetting("LINEAR ELASTIC GAMMA SCALING", "TRUE")) {
+    for (size_t e=0;e<gamma.length();++e) gamma[e] = 1.0;
+    o_gamma.copyFrom(gamma);
+  }
+
   // OCCA build stuff
   properties_t kernelInfo = mesh.props; //copy base occa properties
 
@@ -144,7 +153,12 @@ void mds_t::Setup(platform_t& _platform, mesh_t& _mesh,
     else 
       LIBP_FORCE_ABORT("Unsupported PRECONDITIONER for mds laplacian");
   } else if (deform_linElastic){
-    precon.Setup<IdentityPrecon>(Ndofs);
+    if (settings.compareSetting("PRECONDITIONER", "NONE"))
+      precon.Setup<IdentityPrecon>(Ndofs);
+    else if(settings.compareSetting("PRECONDITIONER", "JACOBI"))
+      precon.Setup<JacobiPrecon>(*this);   // diagonal of both fields
+    else
+      LIBP_FORCE_ABORT("Unsupported PRECONDITIONER for mds linear elasticity (NONE or JACOBI)");
   }
 
   // if (settings.compareSetting("PRECONDITIONER", "JACOBI"))

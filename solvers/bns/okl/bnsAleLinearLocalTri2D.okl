@@ -381,3 +381,219 @@ SOFTWARE.
     rhsX[n + 1*p_Np + e*p_Np*2] = u[1 + 2*id];
   }
 }
+
+
+/* ------------------------------------------------------------------------
+   LINEARELASTIC variant of LINEARSOLVELOCAL: ONE coupled Jacobi-PCG for both
+   fields (the system the LINEARSOLVE path solves with mds_t::Operator), in the
+   same element-local storage and with the same shared gather-scatters and
+   reductions. The per-field partial sums of alePcgLocalInitNorms,
+   alePcgLocalDot and alePcgLocalUpdate are added on the host, and the same
+   alpha (beta) is used for both fields. Element operator: isotropic linear
+   elasticity of mdsPartialAxLinElasticTri2D (lambda, mu scaled by gamma_e,
+   1 without [MDS LINEAR ELASTIC GAMMA SCALING]); the diagonal has one value
+   per node and field, invDiag[f + 2*id].
+   ------------------------------------------------------------------------ */
+#define aleLinElasticNodeAx(n, rx, ry, sx, sy, gJ, lambda, mu, Se, su, sv, Au, Av) \
+{                                                                            \
+  dfloat qrr_u = 0., qrs_u = 0., qsr_u = 0., qss_u = 0.;                     \
+  dfloat qrr_v = 0., qrs_v = 0., qsr_v = 0., qss_v = 0.;                     \
+  for (int k=0;k<p_Np;k++) {                                                 \
+    const dfloat Srr_ = Se[n+k*p_Np+0*p_Np*p_Np];                            \
+    const dfloat Srs_ = Se[n+k*p_Np+1*p_Np*p_Np];                            \
+    const dfloat Ssr_ = Se[n+k*p_Np+2*p_Np*p_Np];                            \
+    const dfloat Sss_ = Se[n+k*p_Np+3*p_Np*p_Np];                            \
+    const dfloat qn_u = su[k];                                               \
+    const dfloat qn_v = sv[k];                                               \
+    qrr_u += Srr_*qn_u;  qrs_u += Srs_*qn_u;                                 \
+    qsr_u += Ssr_*qn_u;  qss_u += Sss_*qn_u;                                 \
+    qrr_v += Srr_*qn_v;  qrs_v += Srs_*qn_v;                                 \
+    qsr_v += Ssr_*qn_v;  qss_v += Sss_*qn_v;                                 \
+  }                                                                          \
+  const dfloat Kxx_u = rx*rx*qrr_u + rx*sx*(qrs_u+qsr_u) + sx*sx*qss_u;      \
+  const dfloat Kyy_u = ry*ry*qrr_u + ry*sy*(qrs_u+qsr_u) + sy*sy*qss_u;      \
+  const dfloat Kxy_u = rx*ry*qrr_u + rx*sy*qrs_u + sx*ry*qsr_u + sx*sy*qss_u;\
+  const dfloat Kyx_u = rx*ry*qrr_u + ry*sx*qrs_u + sy*rx*qsr_u + sx*sy*qss_u;\
+  const dfloat Kxx_v = rx*rx*qrr_v + rx*sx*(qrs_v+qsr_v) + sx*sx*qss_v;      \
+  const dfloat Kyy_v = ry*ry*qrr_v + ry*sy*(qrs_v+qsr_v) + sy*sy*qss_v;      \
+  const dfloat Kxy_v = rx*ry*qrr_v + rx*sy*qrs_v + sx*ry*qsr_v + sx*sy*qss_v;\
+  const dfloat Kyx_v = rx*ry*qrr_v + ry*sx*qrs_v + sy*rx*qsr_v + sx*sy*qss_v;\
+  Au = gJ*((lambda+2*mu)*Kxx_u + mu*Kyy_u + lambda*Kxy_v + mu*Kyx_v);        \
+  Av = gJ*(lambda*Kyx_u + mu*Kxy_u + mu*Kxx_v + (lambda+2*mu)*Kyy_v);        \
+}
+
+/* g(t) onto the masked nodes of u, then per element
+     rb[0,1] = -A_K u   (assembled: b - A x, the initial residual)
+     rb[2,3] = -A_K g   (assembled: b, for the RHS-2NORM stopping test)    */
+@kernel void alePcgLocalResidualLinElasticTri2D(const dlong Nelements,
+                                                const dfloat t,
+                                      @restrict const dfloat * x,
+                                      @restrict const dfloat * y,
+                                      @restrict const dfloat * z,
+                                      @restrict const int    * mapB,
+                                      @restrict const dfloat * wJ,
+                                      @restrict const dfloat * vgeo,
+                                      @restrict const dfloat * Se,
+                                                const dfloat   lambda,
+                                                const dfloat   mu,
+                                      @restrict const dfloat * gamma,
+                                      @restrict       dfloat * u,
+                                      @restrict       dfloat * rb){
+
+  for(dlong eo=0;eo<Nelements;eo+=p_NblockV;@outer(0)){
+    @shared dfloat s_ux[p_NblockV][p_Np];
+    @shared dfloat s_uy[p_NblockV][p_Np];
+    @shared dfloat s_gx[p_NblockV][p_Np];
+    @shared dfloat s_gy[p_NblockV][p_Np];
+
+    for(int es=0;es<p_NblockV;++es;@inner(1)){
+      for(int n=0;n<p_Np;++n;@inner(0)){
+        const dlong e = eo+es;
+        if(e<Nelements){
+          const dlong id = n + e*p_Np;
+          const int bc = mapB[id];
+
+          dfloat ux = u[0 + 2*id], uy = u[1 + 2*id];
+          dfloat gx = 0., gy = 0.;
+
+          if(bc>0){
+            bnsMeshBoundary2D(bc, t, x[id], y[id], &gx, &gy);
+            ux = gx; uy = gy;
+            u[0 + 2*id] = gx;
+            u[1 + 2*id] = gy;
+          }
+          s_ux[es][n] = ux;  s_uy[es][n] = uy;
+          s_gx[es][n] = gx;  s_gy[es][n] = gy;
+        }
+      }
+    }
+
+    for(int es=0;es<p_NblockV;++es;@inner(1)){
+      for(int n=0;n<p_Np;++n;@inner(0)){
+        const dlong e = eo+es;
+        if(e<Nelements){
+          const dlong vid = e*p_Nvgeo;
+          const dfloat rx = vgeo[vid + p_RXID];
+          const dfloat ry = vgeo[vid + p_RYID];
+          const dfloat sx = vgeo[vid + p_SXID];
+          const dfloat sy = vgeo[vid + p_SYID];
+          const dfloat gJ = gamma[e]*wJ[e];
+
+          dfloat Au, Av, Ag, Bg;
+          aleLinElasticNodeAx(n, rx, ry, sx, sy, gJ, lambda, mu, Se,
+                              s_ux[es], s_uy[es], Au, Av);
+          aleLinElasticNodeAx(n, rx, ry, sx, sy, gJ, lambda, mu, Se,
+                              s_gx[es], s_gy[es], Ag, Bg);
+
+          const dlong id = n + e*p_Np;
+          rb[0 + 4*id] = -Au;
+          rb[1 + 4*id] = -Av;
+          rb[2 + 4*id] = -Ag;
+          rb[3 + 4*id] = -Bg;
+        }
+      }
+    }
+  }
+}
+
+/* z = M^{-1} r with a Jacobi diagonal per field (invDiag[f + 2*id], 0 at
+   masked nodes), evaluated in float as the pfloat JacobiPrecon of
+   LINEARSOLVE, and the per-field partial sums of r.z (partial K=2).       */
+@kernel void alePcgLocalPreconDotLinElastic(const dlong N,
+                                            const dlong Nblocks,
+                                  @restrict const dfloat * w,
+                                  @restrict const dfloat * invDiag,
+                                  @restrict const dfloat * r,
+                                  @restrict       dfloat * zz,
+                                  @restrict       dfloat * partial){
+
+  for(dlong b=0;b<Nblocks;++b;@outer(0)){
+    @shared dfloat s0[p_cgBlock];
+    @shared dfloat s1[p_cgBlock];
+
+    for(int t=0;t<p_cgBlock;++t;@inner(0)){
+      dfloat a0 = 0., a1 = 0.;
+      for(dlong id=b*p_cgBlock+t;id<N;id+=Nblocks*p_cgBlock){
+        const float  dx = (float) invDiag[0 + 2*id];
+        const float  dy = (float) invDiag[1 + 2*id];
+        const dfloat rx = r[0 + 2*id], ry = r[1 + 2*id];
+        const dfloat zx = (dfloat) (dx*((float) rx));
+        const dfloat zy = (dfloat) (dy*((float) ry));
+        const dfloat wi = w[id];
+        zz[0 + 2*id] = zx;
+        zz[1 + 2*id] = zy;
+        a0 += wi*rx*zx;  a1 += wi*ry*zy;
+      }
+      s0[t] = a0;  s1[t] = a1;
+    }
+
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<128){ s0[t]+=s0[t+128]; s1[t]+=s1[t+128]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t< 64){ s0[t]+=s0[t+ 64]; s1[t]+=s1[t+ 64]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t< 32){ s0[t]+=s0[t+ 32]; s1[t]+=s1[t+ 32]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t< 16){ s0[t]+=s0[t+ 16]; s1[t]+=s1[t+ 16]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<  8){ s0[t]+=s0[t+  8]; s1[t]+=s1[t+  8]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<  4){ s0[t]+=s0[t+  4]; s1[t]+=s1[t+  4]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<  2){ s0[t]+=s0[t+  2]; s1[t]+=s1[t+  2]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<  1){
+      partial[0 + 2*b] = s0[0] + s0[1];
+      partial[1 + 2*b] = s1[0] + s1[1];
+    }
+  }
+}
+
+/* p = z + beta p (one beta for the coupled system), then Ap = A_K p per
+   element (unassembled). p is 0 at masked nodes because z is.            */
+@kernel void alePcgLocalAxLinElasticTri2D(const dlong Nelements,
+                                          const dfloat beta,
+                                @restrict const dfloat * wJ,
+                                @restrict const dfloat * vgeo,
+                                @restrict const dfloat * Se,
+                                          const dfloat   lambda,
+                                          const dfloat   mu,
+                                @restrict const dfloat * gamma,
+                                @restrict const dfloat * zz,
+                                @restrict       dfloat * p,
+                                @restrict       dfloat * Ap){
+
+  for(dlong eo=0;eo<Nelements;eo+=p_NblockV;@outer(0)){
+    @shared dfloat s_px[p_NblockV][p_Np];
+    @shared dfloat s_py[p_NblockV][p_Np];
+
+    for(int es=0;es<p_NblockV;++es;@inner(1)){
+      for(int n=0;n<p_Np;++n;@inner(0)){
+        const dlong e = eo+es;
+        if(e<Nelements){
+          const dlong id = n + e*p_Np;
+          const dfloat px = zz[0 + 2*id] + beta*p[0 + 2*id];
+          const dfloat py = zz[1 + 2*id] + beta*p[1 + 2*id];
+          p[0 + 2*id] = px;
+          p[1 + 2*id] = py;
+          s_px[es][n] = px;
+          s_py[es][n] = py;
+        }
+      }
+    }
+
+    for(int es=0;es<p_NblockV;++es;@inner(1)){
+      for(int n=0;n<p_Np;++n;@inner(0)){
+        const dlong e = eo+es;
+        if(e<Nelements){
+          const dlong vid = e*p_Nvgeo;
+          const dfloat rx = vgeo[vid + p_RXID];
+          const dfloat ry = vgeo[vid + p_RYID];
+          const dfloat sx = vgeo[vid + p_SXID];
+          const dfloat sy = vgeo[vid + p_SYID];
+          const dfloat gJ = gamma[e]*wJ[e];
+
+          dfloat Au, Av;
+          aleLinElasticNodeAx(n, rx, ry, sx, sy, gJ, lambda, mu, Se,
+                              s_px[es], s_py[es], Au, Av);
+
+          const dlong id = n + e*p_Np;
+          Ap[0 + 2*id] = Au;
+          Ap[1 + 2*id] = Av;
+        }
+      }
+    }
+  }
+}

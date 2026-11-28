@@ -160,3 +160,143 @@ SOFTWARE.
     v[1 + 2*id] = qy[id];
   }
 }
+
+
+/* ------------------------------------------------------------------------
+   LINEARELASTIC variant of PSEUDOTIMELOCAL. Same storage (v, r interleaved
+   [element][node][field], K = 2) and the same three steps; only the element
+   operator and the diagonal differ:
+
+     r_K = -A_K v_K,   A_K the isotropic linear-elasticity operator of
+                       mdsPartialAxLinElasticTri2D (lambda, mu scaled by
+                       gamma_e, which is 1 without [MDS LINEAR ELASTIC GAMMA
+                       SCALING]); both fields are coupled,
+     v  += omega D^{-1} r  with D = diag(A) per field: invDiag[f + 2*id].
+
+   K_ab q = sum_k int d_a phi_n d_b phi_k q_k (a: test, b: trial) from the
+   reference contractions with Se ([test][trial]: rr, rs, sr, ss):
+     (A q)_u = gJ [ (l+2m) Kxx u + m Kyy u + l Kxy v + m Kyx v ]
+     (A q)_v = gJ [ l Kyx u + m Kxy u + m Kxx v + (l+2m) Kyy v ]
+   ------------------------------------------------------------------------ */
+#define aleLinElasticNodeAx(n, rx, ry, sx, sy, gJ, lambda, mu, Se, su, sv, Au, Av) \
+{                                                                            \
+  dfloat qrr_u = 0., qrs_u = 0., qsr_u = 0., qss_u = 0.;                     \
+  dfloat qrr_v = 0., qrs_v = 0., qsr_v = 0., qss_v = 0.;                     \
+  for (int k=0;k<p_Np;k++) {                                                 \
+    const dfloat Srr_ = Se[n+k*p_Np+0*p_Np*p_Np];                            \
+    const dfloat Srs_ = Se[n+k*p_Np+1*p_Np*p_Np];                            \
+    const dfloat Ssr_ = Se[n+k*p_Np+2*p_Np*p_Np];                            \
+    const dfloat Sss_ = Se[n+k*p_Np+3*p_Np*p_Np];                            \
+    const dfloat qn_u = su[k];                                               \
+    const dfloat qn_v = sv[k];                                               \
+    qrr_u += Srr_*qn_u;  qrs_u += Srs_*qn_u;                                 \
+    qsr_u += Ssr_*qn_u;  qss_u += Sss_*qn_u;                                 \
+    qrr_v += Srr_*qn_v;  qrs_v += Srs_*qn_v;                                 \
+    qsr_v += Ssr_*qn_v;  qss_v += Sss_*qn_v;                                 \
+  }                                                                          \
+  const dfloat Kxx_u = rx*rx*qrr_u + rx*sx*(qrs_u+qsr_u) + sx*sx*qss_u;      \
+  const dfloat Kyy_u = ry*ry*qrr_u + ry*sy*(qrs_u+qsr_u) + sy*sy*qss_u;      \
+  const dfloat Kxy_u = rx*ry*qrr_u + rx*sy*qrs_u + sx*ry*qsr_u + sx*sy*qss_u;\
+  const dfloat Kyx_u = rx*ry*qrr_u + ry*sx*qrs_u + sy*rx*qsr_u + sx*sy*qss_u;\
+  const dfloat Kxx_v = rx*rx*qrr_v + rx*sx*(qrs_v+qsr_v) + sx*sx*qss_v;      \
+  const dfloat Kyy_v = ry*ry*qrr_v + ry*sy*(qrs_v+qsr_v) + sy*sy*qss_v;      \
+  const dfloat Kxy_v = rx*ry*qrr_v + rx*sy*qrs_v + sx*ry*qsr_v + sx*sy*qss_v;\
+  const dfloat Kyx_v = rx*ry*qrr_v + ry*sx*qrs_v + sy*rx*qsr_v + sx*sy*qss_v;\
+  Au = gJ*((lambda+2*mu)*Kxx_u + mu*Kyy_u + lambda*Kxy_v + mu*Kyx_v);        \
+  Av = gJ*(lambda*Kyx_u + mu*Kxy_u + mu*Kxx_v + (lambda+2*mu)*Kyy_v);        \
+}
+
+/* g(t) onto the masked nodes of v, then r = -A_K v per element */
+@kernel void alePseudoLocalResidualLinElasticTri2D(const dlong Nelements,
+                                                   const dfloat t,
+                                         @restrict const dfloat * x,
+                                         @restrict const dfloat * y,
+                                         @restrict const dfloat * z,
+                                         @restrict const int    * mapB,
+                                         @restrict const dfloat * wJ,
+                                         @restrict const dfloat * vgeo,
+                                         @restrict const dfloat * Se,
+                                                   const dfloat   lambda,
+                                                   const dfloat   mu,
+                                         @restrict const dfloat * gamma,
+                                         @restrict       dfloat * v,
+                                         @restrict       dfloat * r){
+
+  for(dlong eo=0;eo<Nelements;eo+=p_NblockV;@outer(0)){
+    @shared dfloat s_qu[p_NblockV][p_Np];
+    @shared dfloat s_qv[p_NblockV][p_Np];
+
+    for(int es=0;es<p_NblockV;++es;@inner(1)){
+      for(int n=0;n<p_Np;++n;@inner(0)){
+        const dlong e = eo+es;
+        if(e<Nelements){
+          const dlong id = n + e*p_Np;
+          const int bc = mapB[id];
+
+          dfloat qx = v[0 + 2*id];
+          dfloat qy = v[1 + 2*id];
+
+          if(bc>0){
+            qx = 0.; qy = 0.;
+            bnsMeshBoundary2D(bc, t, x[id], y[id], &qx, &qy);
+            v[0 + 2*id] = qx;
+            v[1 + 2*id] = qy;
+          }
+          s_qu[es][n] = qx;
+          s_qv[es][n] = qy;
+        }
+      }
+    }
+
+    for(int es=0;es<p_NblockV;++es;@inner(1)){
+      for(int n=0;n<p_Np;++n;@inner(0)){
+        const dlong e = eo+es;
+        if(e<Nelements){
+          const dlong vid = e*p_Nvgeo;
+          const dfloat rx = vgeo[vid + p_RXID];
+          const dfloat ry = vgeo[vid + p_RYID];
+          const dfloat sx = vgeo[vid + p_SXID];
+          const dfloat sy = vgeo[vid + p_SYID];
+          const dfloat gJ = gamma[e]*wJ[e];
+
+          dfloat Au, Av;
+          aleLinElasticNodeAx(n, rx, ry, sx, sy, gJ, lambda, mu, Se,
+                              s_qu[es], s_qv[es], Au, Av);
+
+          const dlong id = n + e*p_Np;
+          r[0 + 2*id] = -Au;
+          r[1 + 2*id] = -Av;
+        }
+      }
+    }
+  }
+}
+
+/* v += omega D^{-1} r at unmasked nodes, with a diagonal per field
+   (invDiag[f + 2*id], 0 at masked nodes), and copy v into rhsX            */
+@kernel void alePseudoLocalUpdateLinElasticTri2D(const dlong Nnodes,
+                                                 const dfloat omega,
+                                       @restrict const int    * mapB,
+                                       @restrict const dfloat * invDiag,
+                                       @restrict const dfloat * r,
+                                       @restrict       dfloat * v,
+                                       @restrict       dfloat * rhsX){
+
+  for(dlong id=0;id<Nnodes;++id;@tile(256,@outer(0),@inner(0))){
+    const dlong e = id/p_Np;
+    const int   n = id%p_Np;
+
+    dfloat vx = v[0 + 2*id];
+    dfloat vy = v[1 + 2*id];
+
+    if(mapB[id]<=0){ // unmasked: one Jacobi-scaled step
+      vx += omega*invDiag[0 + 2*id]*r[0 + 2*id];
+      vy += omega*invDiag[1 + 2*id]*r[1 + 2*id];
+      v[0 + 2*id] = vx;
+      v[1 + 2*id] = vy;
+    }
+
+    rhsX[n + 0*p_Np + e*p_Np*2] = vx;  // X velocity, libP layout
+    rhsX[n + 1*p_Np + e*p_Np*2] = vy;  // Y velocity
+  }
+}

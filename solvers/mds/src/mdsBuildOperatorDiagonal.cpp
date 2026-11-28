@@ -30,12 +30,18 @@ void mds_t::BuildOperatorDiagonal(memory<dfloat>& diagA){
 
   if(Comm::World().rank()==0) {printf("Building diagonal...");fflush(stdout);}
 
-  memory<dfloat> diagAL(mesh.Np*mesh.Nelements);
+  /* element-local diagonal, Nfields values per node, interleaved
+     [element][node][field] as the gathered vectors of the solve            */
+  memory<dfloat> diagAL(mesh.Np*mesh.Nelements*Nfields);
 
   switch(mesh.elementType){
   case Mesh::TRIANGLES:
-    BuildOperatorDiagonalLaplacianTri2D(diagAL); break;
+    if (deform_linElastic) BuildOperatorDiagonalLinElasticTri2D(diagAL);
+    else                   BuildOperatorDiagonalLaplacianTri2D(diagAL);
+    break;
   case Mesh::TETRAHEDRA:
+    LIBP_ABORT("LINEARELASTIC operator diagonal is implemented for triangles only",
+               deform_linElastic);
     BuildOperatorDiagonalLaplacianTet3D(diagAL); break;
   case Mesh::QUADRILATERALS:
     LIBP_FORCE_ABORT("Quadrilaterals are not supported yet for mesh deformation!");
@@ -44,7 +50,7 @@ void mds_t::BuildOperatorDiagonal(memory<dfloat>& diagA){
   }
 
   // gather the diagonal to assemble it
-  ogsMasked.Gather(diagA, diagAL, 1, ogs::Add, ogs::Trans);
+  ogsMasked.Gather(diagA, diagAL, Nfields, ogs::Add, ogs::Trans);
 
   if(Comm::World().rank()==0) printf("done.\n");
 }
@@ -68,6 +74,48 @@ void mds_t::BuildOperatorDiagonalLaplacianTri2D(memory<dfloat>& A) {
         A[eM*mesh.Np+n] += gammaElement*Gss*mesh.Sss[n+n*mesh.Np];
       } else {
         A[eM*mesh.Np+n] = 1; //just put a 1 so A is invertable
+      }
+    }
+  }
+}
+
+/* Diagonal of the LINEARELASTIC element operator of
+   mdsPartialAxLinElasticTri2D, both fields of every node (interleaved):
+
+     A_uu(n,n) = gamma_e J [ (lambda+2mu) Kxx(n,n) + mu Kyy(n,n) ]
+     A_vv(n,n) = gamma_e J [ mu Kxx(n,n) + (lambda+2mu) Kyy(n,n) ]
+
+   with K_ab(n,n) = int (d_a phi_n)(d_b phi_n) from the reference matrices
+   Srre, Srse, Ssre, Ssse (diagonal entries, so the storage order does not
+   matter). Uses the host geometric factors, i.e. the mesh at setup.        */
+void mds_t::BuildOperatorDiagonalLinElasticTri2D(memory<dfloat>& A) {
+
+  const int Np = mesh.Np;
+
+  for(dlong eM=0;eM<mesh.Nelements;++eM){
+    const dlong vbase = eM*mesh.Nvgeo;
+    const dfloat rx = mesh.vgeo[vbase + mesh.RXID];
+    const dfloat ry = mesh.vgeo[vbase + mesh.RYID];
+    const dfloat sx = mesh.vgeo[vbase + mesh.SXID];
+    const dfloat sy = mesh.vgeo[vbase + mesh.SYID];
+    const dfloat gJ = gamma[eM]*mesh.wJ[eM];
+
+    for(int n=0;n<Np;++n){
+      const dlong id = n + eM*Np;
+      if (mapB[id]!=1) { //dont fill rows for masked nodes
+        const dfloat Srr = mesh.Srre[n+n*Np];
+        const dfloat Srs = mesh.Srse[n+n*Np];
+        const dfloat Ssr = mesh.Ssre[n+n*Np];
+        const dfloat Sss = mesh.Ssse[n+n*Np];
+
+        const dfloat Kxx = rx*rx*Srr + rx*sx*(Srs+Ssr) + sx*sx*Sss;
+        const dfloat Kyy = ry*ry*Srr + ry*sy*(Srs+Ssr) + sy*sy*Sss;
+
+        A[0 + Nfields*id] = gJ*((lambda+2*mu)*Kxx + mu*Kyy);
+        A[1 + Nfields*id] = gJ*(mu*Kxx + (lambda+2*mu)*Kyy);
+      } else {
+        A[0 + Nfields*id] = 1; //just put a 1 so A is invertable
+        A[1 + Nfields*id] = 1;
       }
     }
   }

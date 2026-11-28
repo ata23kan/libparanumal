@@ -204,8 +204,9 @@ void bns_t::Setup(platform_t& _platform, mesh_t& _mesh,
 
   mdsSettings = _settings.extractMdsSettings();
 
-  mdsLambda = 1.0; // TODO: Why are these not coming from the settings -AA
-  mdsMu = 0.35;    // TODO: Why are these not coming from the settings -AA
+  // Lame parameters of the LINEARELASTIC deformation: [MDS LAMBDA], [MDS MU]
+  mdsSettings.getSetting("LAMBDA", mdsLambda);
+  mdsSettings.getSetting("MU", mdsMu);
 
   mdsSolver.Setup(platform, meshN1, mdsSettings,
                   mdsLambda, mdsMu, NBCTypes, mdsBCType);
@@ -298,8 +299,9 @@ void bns_t::Setup(platform_t& _platform, mesh_t& _mesh,
   mdsPseudoStarted = 0;
   mdsPseudoOmega = 0.0;
   if (mdsPseudoTime) {
-    LIBP_ABORT("[MESH VELOCITY METHOD] PSEUDOTIME requires [MDS DEFORMATION METHOD] LAPLACIAN",
-               !mdsSolver.deform_laplace);
+    LIBP_ABORT("[MESH VELOCITY METHOD] PSEUDOTIME and PCG1 require [MDS DEFORMATION METHOD] "
+               "LAPLACIAN (for LINEARELASTIC use PSEUDOTIMELOCAL)",
+               !mdsSolver.deform_laplace && !mdsPseudoLocal);
 
     settings.getSetting("PSEUDO TIME JACOBI WEIGHT", mdsPseudoOmega);
     LIBP_ABORT("[PSEUDO TIME JACOBI WEIGHT] must be positive", !mdsPcg1 && mdsPseudoOmega <= 0.0);
@@ -322,16 +324,19 @@ void bns_t::Setup(platform_t& _platform, mesh_t& _mesh,
       o_rPseudoL = platform.malloc<dfloat>(zeroL);
 
       /* the same D^{-1} as PSEUDOTIME, scattered to every local copy of each
-         unmasked node; masked nodes keep 0 (they are never updated) */
-      zeroL.calloc(NnodesN1);
+         unmasked node; masked nodes keep 0 (they are never updated).
+         LAPLACIAN: one value per node, shared by both directions;
+         LINEARELASTIC: one per node and field, interleaved [f + 2*id]. */
+      zeroL.calloc(mdsNfields*NnodesN1);
       o_pseudoInvDiagL = platform.malloc<dfloat>(zeroL);
       mdsSolver.ogsMasked.Scatter(o_pseudoInvDiagL, mdsSolver.o_pseudoInvDiag,
-                                  1, ogs::NoTrans);
+                                  mdsNfields, ogs::NoTrans);
     }
 
     if (mesh.rank==0) {
       if (mdsPseudoLocal)
-        printf("MDS: element-local pseudo-time grid velocity, converged start, then one Jacobi step (omega %g) per stage, one gather-scatter per call\n", mdsPseudoOmega);
+        printf("MDS: element-local pseudo-time grid velocity (%s), converged start, then one Jacobi step (omega %g) per stage, one gather-scatter per call\n",
+               mdsSolver.deform_laplace ? "LAPLACIAN" : "LINEARELASTIC", mdsPseudoOmega);
       else if (mdsPcg1)
         printf("MDS: EXPERIMENTAL PCG1 grid velocity, converged start, then one Jacobi-PCG iteration (no norm checks) per stage\n");
       else
@@ -342,8 +347,6 @@ void bns_t::Setup(platform_t& _platform, mesh_t& _mesh,
   /* Combined element-local linear solve (see bns_t::MoveMeshLinearLocal) */
   mdsLinearLocal = settings.compareSetting("MESH VELOCITY METHOD", "LINEARSOLVELOCAL");
   if (mdsLinearLocal) {
-    LIBP_ABORT("[MESH VELOCITY METHOD] LINEARSOLVELOCAL requires [MDS DEFORMATION METHOD] LAPLACIAN",
-               !mdsSolver.deform_laplace);
     LIBP_ABORT("[MESH VELOCITY METHOD] LINEARSOLVELOCAL is implemented for 2D only",
                mesh.dim!=2);
     LIBP_ABORT("[MESH VELOCITY METHOD] LINEARSOLVELOCAL requires [MDS LINEAR SOLVER] PCG",
@@ -379,17 +382,19 @@ void bns_t::Setup(platform_t& _platform, mesh_t& _mesh,
 
     /* preconditioner on every local copy: the D^{-1} of the JACOBI
        preconditioner (built the same way, on the initial mesh), or 1 for
-       NONE; 0 at masked nodes */
+       NONE; 0 at masked nodes. LAPLACIAN: one value per node; LINEARELASTIC:
+       one per node and field, interleaved [f + 2*id]. */
     if (cgJacobi) {
       mdsSolver.SetupPseudoTime();
-      zeroL.calloc(NnodesN1);
+      zeroL.calloc(mdsNfields*NnodesN1);
       o_pseudoInvDiagL = platform.malloc<dfloat>(zeroL);
       mdsSolver.ogsMasked.Scatter(o_pseudoInvDiagL, mdsSolver.o_pseudoInvDiag,
-                                  1, ogs::NoTrans);
+                                  mdsNfields, ogs::NoTrans);
     } else {
-      memory<dfloat> oneL(NnodesN1);
+      memory<dfloat> oneL(mdsNfields*NnodesN1);
       for (dlong n=0;n<NnodesN1;n++)
-        oneL[n] = (mdsSolver.mapB[n]>0) ? 0.0 : 1.0;
+        for (int f=0;f<mdsNfields;f++)
+          oneL[f + mdsNfields*n] = (mdsSolver.mapB[n]>0) ? 0.0 : 1.0;
       o_pseudoInvDiagL = platform.malloc<dfloat>(oneL);
     }
 
@@ -401,8 +406,11 @@ void bns_t::Setup(platform_t& _platform, mesh_t& _mesh,
     cgRed.malloc(4);
 
     if (mesh.rank==0)
-      printf("MDS: combined element-local linear solve (PCG, %s, LAST, both directions per gather-scatter and reduction)\n",
-             cgJacobi ? "JACOBI" : "NONE");
+      printf("MDS: combined element-local linear solve (PCG, %s, LAST, %s)\n",
+             cgJacobi ? "JACOBI" : "NONE",
+             mdsSolver.deform_laplace
+               ? "both directions per gather-scatter and reduction"
+               : "LINEARELASTIC, one coupled system");
   }
 
   // Setup ALE velocity
@@ -639,25 +647,29 @@ void bns_t::Setup(platform_t& _platform, mesh_t& _mesh,
   }
 
   if (mdsPseudoLocal) {
+    // LINEARELASTIC: the elasticity residual and the per-field update
+    const std::string leName = mdsSolver.deform_linElastic ? "LinElastic" : "";
     fileName   = oklFilePrefix + "bnsAlePseudoLocal" + suffix + oklFileSuffix;
-    kernelName = "alePseudoLocalResidual" + suffix;
+    kernelName = "alePseudoLocalResidual" + leName + suffix;
     pseudoLocalResidualKernel = platform.buildKernel(fileName, kernelName, kernelInfoN1);
-    kernelName = "alePseudoLocalUpdate" + suffix;
+    kernelName = "alePseudoLocalUpdate" + leName + suffix;
     pseudoLocalUpdateKernel = platform.buildKernel(fileName, kernelName, kernelInfoN1);
     kernelName = "alePseudoLocalPack" + suffix;
     pseudoLocalPackKernel = platform.buildKernel(fileName, kernelName, kernelInfoN1);
   }
 
   if (mdsLinearLocal) {
+    // LINEARELASTIC: elasticity residual and Ax, per-field Jacobi diagonal
+    const std::string leName = mdsSolver.deform_linElastic ? "LinElastic" : "";
     fileName   = oklFilePrefix + "bnsAleLinearLocal" + suffix + oklFileSuffix;
-    kernelName = "alePcgLocalResidual" + suffix;
+    kernelName = "alePcgLocalResidual" + leName + suffix;
     cgResidualKernel  = platform.buildKernel(fileName, kernelName, kernelInfoN1);
-    kernelName = "alePcgLocalAx" + suffix;
+    kernelName = "alePcgLocalAx" + leName + suffix;
     cgAxKernel        = platform.buildKernel(fileName, kernelName, kernelInfoN1);
     kernelName = "alePcgLocalCopy" + suffix;
     cgCopyKernel      = platform.buildKernel(fileName, kernelName, kernelInfoN1);
     cgInitNormsKernel = platform.buildKernel(fileName, "alePcgLocalInitNorms", kernelInfoN1);
-    cgPreconDotKernel = platform.buildKernel(fileName, "alePcgLocalPreconDot", kernelInfoN1);
+    cgPreconDotKernel = platform.buildKernel(fileName, "alePcgLocalPreconDot" + leName, kernelInfoN1);
     cgDotKernel       = platform.buildKernel(fileName, "alePcgLocalDot", kernelInfoN1);
     cgUpdateKernel    = platform.buildKernel(fileName, "alePcgLocalUpdate", kernelInfoN1);
   }

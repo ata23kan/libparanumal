@@ -157,6 +157,7 @@ public:
   void BuildOperatorDiagonal(memory<dfloat>& diagA);
   void BuildOperatorDiagonalLaplacianTri2D(memory<dfloat>& diagA);
   void BuildOperatorDiagonalLaplacianTet3D(memory<dfloat>& diagA);
+  void BuildOperatorDiagonalLinElasticTri2D(memory<dfloat>& diagA);
 
   mds_t SetupNewDegree(mesh_t& meshF);
 
