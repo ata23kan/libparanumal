@@ -1,0 +1,383 @@
+/*
+
+The MIT License (MIT)
+
+Copyright (c) 2017-2022 Tim Warburton, Noel Chalmers, Jesse Chan, Ali Karakus
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+*/
+
+/* Combined (both directions) element-local Jacobi-PCG for the Laplacian grid
+   velocity ([MESH VELOCITY METHOD] LINEARSOLVELOCAL), P1 triangles: the
+   linear-solve counterpart of PSEUDOTIMELOCAL (bnsAlePseudoLocalTri2D.okl).
+
+   Two independent PCG iterations, one per direction, each with its own
+   alpha, beta and stopping test (the algorithm of linearSolverPCG.cpp),
+   share every gather-scatter and every global reduction. Element-local
+   (L-vector) storage in the ogs layout, interleaved by node:
+
+     K=2 arrays (u, r, z, p, Ap): a[f + 2*id],    f = 0 (x), 1 (y)
+     K=4 array  rb:               rb[f + 4*id],   f = r_x, r_y, b_x, b_y
+     id = n + e*p_Np
+
+   rhsX keeps the libP layout [element][field][node]. Dot products over the
+   assembled unknowns are sum_i w_i a_i b_i with w_i = 1/multiplicity at
+   unmasked nodes and 0 at masked (Dirichlet, mapB > 0) nodes. Masked entries
+   of r and Ap are unassembled and never used: w = invDiag = 0 there, so
+   z = p = 0 at masked nodes.
+
+   Reductions write one partial sum per block and direction,
+   partial[f + K*b]; the host sums the blocks and does the MPI_Allreduce.
+   The tree reduction is unrolled as in libP's linAlg kernels.              */
+
+#define p_cgBlock 256
+
+/* u holds the solution (initial guess LAST) and the Dirichlet data on the
+   masked nodes. Writes g(t) onto the masked nodes of u, then per element
+     rb[0,1] = -A_K u   (assembled: b - A x, the initial residual)
+     rb[2,3] = -A_K g   (assembled: b, for the RHS-2NORM stopping test)    */
+@kernel void alePcgLocalResidualTri2D(const dlong Nelements,
+                                      const dfloat t,
+                            @restrict const dfloat * x,
+                            @restrict const dfloat * y,
+                            @restrict const dfloat * z,
+                            @restrict const int    * mapB,
+                            @restrict const dfloat * ggeo,
+                            @restrict const dfloat * S,
+                            @restrict const dfloat * gamma,
+                            @restrict       dfloat * u,
+                            @restrict       dfloat * rb){
+
+  for(dlong eo=0;eo<Nelements;eo+=p_NblockV;@outer(0)){
+    @shared dfloat s_ux[p_NblockV][p_Np];
+    @shared dfloat s_uy[p_NblockV][p_Np];
+    @shared dfloat s_gx[p_NblockV][p_Np];
+    @shared dfloat s_gy[p_NblockV][p_Np];
+
+    for(int es=0;es<p_NblockV;++es;@inner(1)){
+      for(int n=0;n<p_Np;++n;@inner(0)){
+        const dlong e = eo+es;
+        if(e<Nelements){
+          const dlong id = n + e*p_Np;
+          const int bc = mapB[id];
+
+          dfloat ux = u[0 + 2*id], uy = u[1 + 2*id];
+          dfloat gx = 0., gy = 0.;
+
+          if(bc>0){
+            bnsMeshBoundary2D(bc, t, x[id], y[id], &gx, &gy);
+            ux = gx; uy = gy;
+            u[0 + 2*id] = gx;
+            u[1 + 2*id] = gy;
+          }
+          s_ux[es][n] = ux;  s_uy[es][n] = uy;
+          s_gx[es][n] = gx;  s_gy[es][n] = gy;
+        }
+      }
+    }
+
+    for(int es=0;es<p_NblockV;++es;@inner(1)){
+      for(int n=0;n<p_Np;++n;@inner(0)){
+        const dlong e = eo+es;
+        if(e<Nelements){
+          const dlong gid = e*p_Nggeo;
+          const dfloat Grr = ggeo[gid + p_G00ID];
+          const dfloat Grs = ggeo[gid + p_G01ID];
+          const dfloat Gss = ggeo[gid + p_G11ID];
+
+          dfloat urr_x = 0., urs_x = 0., uss_x = 0.;
+          dfloat urr_y = 0., urs_y = 0., uss_y = 0.;
+          dfloat grr_x = 0., grs_x = 0., gss_x = 0.;
+          dfloat grr_y = 0., grs_y = 0., gss_y = 0.;
+
+          #pragma unroll p_Np
+          for (int k=0;k<p_Np;k++) {
+            const dfloat Srr = S[n+k*p_Np+0*p_Np*p_Np];
+            const dfloat Srs = S[n+k*p_Np+1*p_Np*p_Np];
+            const dfloat Sss = S[n+k*p_Np+2*p_Np*p_Np];
+            const dfloat ux = s_ux[es][k], uy = s_uy[es][k];
+            const dfloat gx = s_gx[es][k], gy = s_gy[es][k];
+
+            urr_x += Srr*ux;  urs_x += Srs*ux;  uss_x += Sss*ux;
+            urr_y += Srr*uy;  urs_y += Srs*uy;  uss_y += Sss*uy;
+            grr_x += Srr*gx;  grs_x += Srs*gx;  gss_x += Sss*gx;
+            grr_y += Srr*gy;  grs_y += Srs*gy;  gss_y += Sss*gy;
+          }
+
+          const dfloat g  = gamma[e];
+          const dlong  id = n + e*p_Np;
+          rb[0 + 4*id] = -g*(Grr*urr_x + Grs*urs_x + Gss*uss_x);
+          rb[1 + 4*id] = -g*(Grr*urr_y + Grs*urs_y + Gss*uss_y);
+          rb[2 + 4*id] = -g*(Grr*grr_x + Grs*grs_x + Gss*gss_x);
+          rb[3 + 4*id] = -g*(Grr*grr_y + Grs*grs_y + Gss*gss_y);
+        }
+      }
+    }
+  }
+}
+
+/* After the gather-scatter of rb: copy the residual into r (K=2) and reduce
+   the weighted sums of squares of r_x, r_y, b_x, b_y (partial K=4).       */
+@kernel void alePcgLocalInitNorms(const dlong N,
+                                  const dlong Nblocks,
+                        @restrict const dfloat * w,
+                        @restrict const dfloat * rb,
+                        @restrict       dfloat * r,
+                        @restrict       dfloat * partial){
+
+  for(dlong b=0;b<Nblocks;++b;@outer(0)){
+    @shared dfloat s0[p_cgBlock];
+    @shared dfloat s1[p_cgBlock];
+    @shared dfloat s2[p_cgBlock];
+    @shared dfloat s3[p_cgBlock];
+
+    for(int t=0;t<p_cgBlock;++t;@inner(0)){
+      dfloat a0 = 0., a1 = 0., a2 = 0., a3 = 0.;
+      for(dlong id=b*p_cgBlock+t;id<N;id+=Nblocks*p_cgBlock){
+        const dfloat rx = rb[0 + 4*id], ry = rb[1 + 4*id];
+        const dfloat bx = rb[2 + 4*id], by = rb[3 + 4*id];
+        const dfloat wi = w[id];
+        r[0 + 2*id] = rx;
+        r[1 + 2*id] = ry;
+        a0 += wi*rx*rx;  a1 += wi*ry*ry;
+        a2 += wi*bx*bx;  a3 += wi*by*by;
+      }
+      s0[t] = a0;  s1[t] = a1;  s2[t] = a2;  s3[t] = a3;
+    }
+
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<128){ s0[t]+=s0[t+128]; s1[t]+=s1[t+128]; s2[t]+=s2[t+128]; s3[t]+=s3[t+128]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t< 64){ s0[t]+=s0[t+ 64]; s1[t]+=s1[t+ 64]; s2[t]+=s2[t+ 64]; s3[t]+=s3[t+ 64]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t< 32){ s0[t]+=s0[t+ 32]; s1[t]+=s1[t+ 32]; s2[t]+=s2[t+ 32]; s3[t]+=s3[t+ 32]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t< 16){ s0[t]+=s0[t+ 16]; s1[t]+=s1[t+ 16]; s2[t]+=s2[t+ 16]; s3[t]+=s3[t+ 16]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<  8){ s0[t]+=s0[t+  8]; s1[t]+=s1[t+  8]; s2[t]+=s2[t+  8]; s3[t]+=s3[t+  8]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<  4){ s0[t]+=s0[t+  4]; s1[t]+=s1[t+  4]; s2[t]+=s2[t+  4]; s3[t]+=s3[t+  4]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<  2){ s0[t]+=s0[t+  2]; s1[t]+=s1[t+  2]; s2[t]+=s2[t+  2]; s3[t]+=s3[t+  2]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<  1){
+      partial[0 + 4*b] = s0[0] + s0[1];
+      partial[1 + 4*b] = s1[0] + s1[1];
+      partial[2 + 4*b] = s2[0] + s2[1];
+      partial[3 + 4*b] = s3[0] + s3[1];
+    }
+  }
+}
+
+/* z = M^{-1} r with the Jacobi preconditioner evaluated in float, as the
+   pfloat (= float) JacobiPrecon of LINEARSOLVE does (d2p, invDiag*r, p2d),
+   and the partial sums of r.z (partial K=2). invDiag is 0 at masked nodes.*/
+@kernel void alePcgLocalPreconDot(const dlong N,
+                                  const dlong Nblocks,
+                        @restrict const dfloat * w,
+                        @restrict const dfloat * invDiag,
+                        @restrict const dfloat * r,
+                        @restrict       dfloat * zz,
+                        @restrict       dfloat * partial){
+
+  for(dlong b=0;b<Nblocks;++b;@outer(0)){
+    @shared dfloat s0[p_cgBlock];
+    @shared dfloat s1[p_cgBlock];
+
+    for(int t=0;t<p_cgBlock;++t;@inner(0)){
+      dfloat a0 = 0., a1 = 0.;
+      for(dlong id=b*p_cgBlock+t;id<N;id+=Nblocks*p_cgBlock){
+        const float  d  = (float) invDiag[id];
+        const dfloat rx = r[0 + 2*id], ry = r[1 + 2*id];
+        const dfloat zx = (dfloat) (d*((float) rx));
+        const dfloat zy = (dfloat) (d*((float) ry));
+        const dfloat wi = w[id];
+        zz[0 + 2*id] = zx;
+        zz[1 + 2*id] = zy;
+        a0 += wi*rx*zx;  a1 += wi*ry*zy;
+      }
+      s0[t] = a0;  s1[t] = a1;
+    }
+
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<128){ s0[t]+=s0[t+128]; s1[t]+=s1[t+128]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t< 64){ s0[t]+=s0[t+ 64]; s1[t]+=s1[t+ 64]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t< 32){ s0[t]+=s0[t+ 32]; s1[t]+=s1[t+ 32]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t< 16){ s0[t]+=s0[t+ 16]; s1[t]+=s1[t+ 16]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<  8){ s0[t]+=s0[t+  8]; s1[t]+=s1[t+  8]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<  4){ s0[t]+=s0[t+  4]; s1[t]+=s1[t+  4]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<  2){ s0[t]+=s0[t+  2]; s1[t]+=s1[t+  2]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<  1){
+      partial[0 + 2*b] = s0[0] + s0[1];
+      partial[1 + 2*b] = s1[0] + s1[1];
+    }
+  }
+}
+
+/* p = z + beta p (per direction), then Ap = A_K p per element (unassembled).
+   p is 0 at masked nodes because z is.                                     */
+@kernel void alePcgLocalAxTri2D(const dlong Nelements,
+                                const dfloat beta_x,
+                                const dfloat beta_y,
+                      @restrict const dfloat * ggeo,
+                      @restrict const dfloat * S,
+                      @restrict const dfloat * gamma,
+                      @restrict const dfloat * zz,
+                      @restrict       dfloat * p,
+                      @restrict       dfloat * Ap){
+
+  for(dlong eo=0;eo<Nelements;eo+=p_NblockV;@outer(0)){
+    @shared dfloat s_px[p_NblockV][p_Np];
+    @shared dfloat s_py[p_NblockV][p_Np];
+
+    for(int es=0;es<p_NblockV;++es;@inner(1)){
+      for(int n=0;n<p_Np;++n;@inner(0)){
+        const dlong e = eo+es;
+        if(e<Nelements){
+          const dlong id = n + e*p_Np;
+          const dfloat px = zz[0 + 2*id] + beta_x*p[0 + 2*id];
+          const dfloat py = zz[1 + 2*id] + beta_y*p[1 + 2*id];
+          p[0 + 2*id] = px;
+          p[1 + 2*id] = py;
+          s_px[es][n] = px;
+          s_py[es][n] = py;
+        }
+      }
+    }
+
+    for(int es=0;es<p_NblockV;++es;@inner(1)){
+      for(int n=0;n<p_Np;++n;@inner(0)){
+        const dlong e = eo+es;
+        if(e<Nelements){
+          const dlong gid = e*p_Nggeo;
+          const dfloat Grr = ggeo[gid + p_G00ID];
+          const dfloat Grs = ggeo[gid + p_G01ID];
+          const dfloat Gss = ggeo[gid + p_G11ID];
+
+          dfloat qrr_x = 0., qrs_x = 0., qss_x = 0.;
+          dfloat qrr_y = 0., qrs_y = 0., qss_y = 0.;
+
+          #pragma unroll p_Np
+          for (int k=0;k<p_Np;k++) {
+            const dfloat Srr = S[n+k*p_Np+0*p_Np*p_Np];
+            const dfloat Srs = S[n+k*p_Np+1*p_Np*p_Np];
+            const dfloat Sss = S[n+k*p_Np+2*p_Np*p_Np];
+            const dfloat px  = s_px[es][k];
+            const dfloat py  = s_py[es][k];
+
+            qrr_x += Srr*px;  qrs_x += Srs*px;  qss_x += Sss*px;
+            qrr_y += Srr*py;  qrs_y += Srs*py;  qss_y += Sss*py;
+          }
+
+          const dfloat g  = gamma[e];
+          const dlong  id = n + e*p_Np;
+          Ap[0 + 2*id] = g*(Grr*qrr_x + Grs*qrs_x + Gss*qss_x);
+          Ap[1 + 2*id] = g*(Grr*qrr_y + Grs*qrs_y + Gss*qss_y);
+        }
+      }
+    }
+  }
+}
+
+/* weighted partial sums of a.c per direction (partial K=2) */
+@kernel void alePcgLocalDot(const dlong N,
+                            const dlong Nblocks,
+                  @restrict const dfloat * w,
+                  @restrict const dfloat * a,
+                  @restrict const dfloat * c,
+                  @restrict       dfloat * partial){
+
+  for(dlong b=0;b<Nblocks;++b;@outer(0)){
+    @shared dfloat s0[p_cgBlock];
+    @shared dfloat s1[p_cgBlock];
+
+    for(int t=0;t<p_cgBlock;++t;@inner(0)){
+      dfloat a0 = 0., a1 = 0.;
+      for(dlong id=b*p_cgBlock+t;id<N;id+=Nblocks*p_cgBlock){
+        const dfloat wi = w[id];
+        a0 += wi*a[0 + 2*id]*c[0 + 2*id];
+        a1 += wi*a[1 + 2*id]*c[1 + 2*id];
+      }
+      s0[t] = a0;  s1[t] = a1;
+    }
+
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<128){ s0[t]+=s0[t+128]; s1[t]+=s1[t+128]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t< 64){ s0[t]+=s0[t+ 64]; s1[t]+=s1[t+ 64]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t< 32){ s0[t]+=s0[t+ 32]; s1[t]+=s1[t+ 32]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t< 16){ s0[t]+=s0[t+ 16]; s1[t]+=s1[t+ 16]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<  8){ s0[t]+=s0[t+  8]; s1[t]+=s1[t+  8]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<  4){ s0[t]+=s0[t+  4]; s1[t]+=s1[t+  4]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<  2){ s0[t]+=s0[t+  2]; s1[t]+=s1[t+  2]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<  1){
+      partial[0 + 2*b] = s0[0] + s0[1];
+      partial[1 + 2*b] = s1[0] + s1[1];
+    }
+  }
+}
+
+/* u += alpha p, r -= alpha Ap (per direction), and the weighted partial sums
+   of r.r (partial K=2); the counterpart of updatePCG.                     */
+@kernel void alePcgLocalUpdate(const dlong N,
+                               const dlong Nblocks,
+                               const dfloat alpha_x,
+                               const dfloat alpha_y,
+                     @restrict const dfloat * w,
+                     @restrict const dfloat * p,
+                     @restrict const dfloat * Ap,
+                     @restrict       dfloat * u,
+                     @restrict       dfloat * r,
+                     @restrict       dfloat * partial){
+
+  for(dlong b=0;b<Nblocks;++b;@outer(0)){
+    @shared dfloat s0[p_cgBlock];
+    @shared dfloat s1[p_cgBlock];
+
+    for(int t=0;t<p_cgBlock;++t;@inner(0)){
+      dfloat a0 = 0., a1 = 0.;
+      for(dlong id=b*p_cgBlock+t;id<N;id+=Nblocks*p_cgBlock){
+        u[0 + 2*id] += alpha_x*p[0 + 2*id];
+        u[1 + 2*id] += alpha_y*p[1 + 2*id];
+        const dfloat rx = r[0 + 2*id] - alpha_x*Ap[0 + 2*id];
+        const dfloat ry = r[1 + 2*id] - alpha_y*Ap[1 + 2*id];
+        r[0 + 2*id] = rx;
+        r[1 + 2*id] = ry;
+        const dfloat wi = w[id];
+        a0 += wi*rx*rx;  a1 += wi*ry*ry;
+      }
+      s0[t] = a0;  s1[t] = a1;
+    }
+
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<128){ s0[t]+=s0[t+128]; s1[t]+=s1[t+128]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t< 64){ s0[t]+=s0[t+ 64]; s1[t]+=s1[t+ 64]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t< 32){ s0[t]+=s0[t+ 32]; s1[t]+=s1[t+ 32]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t< 16){ s0[t]+=s0[t+ 16]; s1[t]+=s1[t+ 16]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<  8){ s0[t]+=s0[t+  8]; s1[t]+=s1[t+  8]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<  4){ s0[t]+=s0[t+  4]; s1[t]+=s1[t+  4]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<  2){ s0[t]+=s0[t+  2]; s1[t]+=s1[t+  2]; }
+    for(int t=0;t<p_cgBlock;++t;@inner(0)) if(t<  1){
+      partial[0 + 2*b] = s0[0] + s0[1];
+      partial[1 + 2*b] = s1[0] + s1[1];
+    }
+  }
+}
+
+/* copy the solution (K=2 ogs layout) into rhsX (libP layout) */
+@kernel void alePcgLocalCopyTri2D(const dlong Nnodes,
+                        @restrict const dfloat * u,
+                        @restrict       dfloat * rhsX){
+
+  for(dlong id=0;id<Nnodes;++id;@tile(256,@outer(0),@inner(0))){
+    const dlong e = id/p_Np;
+    const int   n = id%p_Np;
+    rhsX[n + 0*p_Np + e*p_Np*2] = u[0 + 2*id];
+    rhsX[n + 1*p_Np + e*p_Np*2] = u[1 + 2*id];
+  }
+}

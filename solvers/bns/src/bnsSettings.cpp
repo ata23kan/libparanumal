@@ -99,8 +99,8 @@ bnsSettings_t::bnsSettings_t(comm_t& _comm):
 
   newSetting("MESH VELOCITY METHOD",
              "LINEARSOLVE",
-             "SOLVEMESH grid velocity: linear solve, or pseudo-time relaxation of the same problem in every RK stage",
-             {"LINEARSOLVE", "PSEUDOTIME", "PCG1"});
+             "SOLVEMESH grid velocity: linear solve, or pseudo-time relaxation of the same problem in every RK stage (PSEUDOTIME: gathered dofs; PSEUDOTIMELOCAL: element-local storage, one gather-scatter per call; LINEARSOLVELOCAL: the linear solve with both directions combined in element-local storage, one gather-scatter per operator; the LOCAL variants are 2D Laplacian only)",
+             {"LINEARSOLVE", "LINEARSOLVELOCAL", "PSEUDOTIME", "PSEUDOTIMELOCAL", "PCG1"});
 
   newSetting("PSEUDO TIME JACOBI WEIGHT",
              "0.6666666666666667",
@@ -139,7 +139,8 @@ void bnsSettings_t::report() {
     reportSetting("OUTPUT INTERVAL");
     reportSetting("OUTPUT TO FILE");
     reportSetting("MESH VELOCITY METHOD");
-    if (compareSetting("MESH VELOCITY METHOD","PSEUDOTIME"))
+    if (compareSetting("MESH VELOCITY METHOD","PSEUDOTIME") ||
+        compareSetting("MESH VELOCITY METHOD","PSEUDOTIMELOCAL"))
       reportSetting("PSEUDO TIME JACOBI WEIGHT");
     reportSetting("MOVEMESH TIMING");
     reportSetting("REPORT FORCES");

@@ -291,6 +291,10 @@ void bns_t::Setup(platform_t& _platform, mesh_t& _mesh,
      Jacobi step (see mds_t::OneIterationPCG). */
   mdsPcg1 = settings.compareSetting("MESH VELOCITY METHOD", "PCG1");
   if (mdsPcg1) mdsPseudoTime = 1;
+  /* PSEUDOTIMELOCAL: same converged start and Jacobi step, but after the
+     start the step runs on element-local storage (MoveMeshPseudoLocal). */
+  mdsPseudoLocal = settings.compareSetting("MESH VELOCITY METHOD", "PSEUDOTIMELOCAL");
+  if (mdsPseudoLocal) mdsPseudoTime = 1;
   mdsPseudoStarted = 0;
   mdsPseudoOmega = 0.0;
   if (mdsPseudoTime) {
@@ -306,12 +310,99 @@ void bns_t::Setup(platform_t& _platform, mesh_t& _mesh,
     zeroV.calloc(mdsNdirs*(mdsNLocal+mdsNhalo));
     o_GvPseudo = platform.malloc<dfloat>(zeroV);
 
+    if (mdsPseudoLocal) {
+      LIBP_ABORT("[MESH VELOCITY METHOD] PSEUDOTIMELOCAL is implemented for 2D only",
+                 mesh.dim!=2);
+
+      const dlong NnodesN1 = meshN1.Nelements*meshN1.Np;
+
+      memory<dfloat> zeroL;
+      zeroL.calloc(2*NnodesN1);
+      o_vPseudoL = platform.malloc<dfloat>(zeroL);
+      o_rPseudoL = platform.malloc<dfloat>(zeroL);
+
+      /* the same D^{-1} as PSEUDOTIME, scattered to every local copy of each
+         unmasked node; masked nodes keep 0 (they are never updated) */
+      zeroL.calloc(NnodesN1);
+      o_pseudoInvDiagL = platform.malloc<dfloat>(zeroL);
+      mdsSolver.ogsMasked.Scatter(o_pseudoInvDiagL, mdsSolver.o_pseudoInvDiag,
+                                  1, ogs::NoTrans);
+    }
+
     if (mesh.rank==0) {
-      if (mdsPcg1)
+      if (mdsPseudoLocal)
+        printf("MDS: element-local pseudo-time grid velocity, converged start, then one Jacobi step (omega %g) per stage, one gather-scatter per call\n", mdsPseudoOmega);
+      else if (mdsPcg1)
         printf("MDS: EXPERIMENTAL PCG1 grid velocity, converged start, then one Jacobi-PCG iteration (no norm checks) per stage\n");
       else
         printf("MDS: pseudo-time grid velocity, converged start, then one Jacobi step (omega %g) per stage\n", mdsPseudoOmega);
     }
+  }
+
+  /* Combined element-local linear solve (see bns_t::MoveMeshLinearLocal) */
+  mdsLinearLocal = settings.compareSetting("MESH VELOCITY METHOD", "LINEARSOLVELOCAL");
+  if (mdsLinearLocal) {
+    LIBP_ABORT("[MESH VELOCITY METHOD] LINEARSOLVELOCAL requires [MDS DEFORMATION METHOD] LAPLACIAN",
+               !mdsSolver.deform_laplace);
+    LIBP_ABORT("[MESH VELOCITY METHOD] LINEARSOLVELOCAL is implemented for 2D only",
+               mesh.dim!=2);
+    LIBP_ABORT("[MESH VELOCITY METHOD] LINEARSOLVELOCAL requires [MDS LINEAR SOLVER] PCG",
+               !mdsSettings.compareSetting("LINEAR SOLVER", "PCG"));
+    LIBP_ABORT("[MESH VELOCITY METHOD] LINEARSOLVELOCAL requires [MDS INITIAL GUESS STRATEGY] LAST",
+               !mdsSettings.compareSetting("INITIAL GUESS STRATEGY", "LAST"));
+    const int cgJacobi = mdsSettings.compareSetting("PRECONDITIONER", "JACOBI");
+    LIBP_ABORT("[MESH VELOCITY METHOD] LINEARSOLVELOCAL requires [MDS PRECONDITIONER] JACOBI or NONE",
+               !cgJacobi && !mdsSettings.compareSetting("PRECONDITIONER", "NONE"));
+
+    const dlong NnodesN1 = meshN1.Nelements*meshN1.Np;
+
+    memory<dfloat> zeroL;
+    zeroL.calloc(4*NnodesN1);
+    o_cgRB = platform.malloc<dfloat>(zeroL);
+    zeroL.calloc(2*NnodesN1);
+    o_cgU  = platform.malloc<dfloat>(zeroL);   // LAST starts from zero, as LINEARSOLVE
+    o_cgR  = platform.malloc<dfloat>(zeroL);
+    o_cgZ  = platform.malloc<dfloat>(zeroL);
+    o_cgP  = platform.malloc<dfloat>(zeroL);
+    o_cgAp = platform.malloc<dfloat>(zeroL);
+
+    /* dot-product weights: 1/multiplicity of each unmasked node (over all
+       ranks), 0 at masked nodes, so sum_i w_i a_i b_i over the local copies
+       is the dot product of the assembled vectors */
+    memory<dfloat> wL(NnodesN1);
+    for (dlong n=0;n<NnodesN1;n++)
+      wL[n] = (mdsSolver.mapB[n]>0) ? 0.0 : 1.0;
+    mdsSolver.ogsMasked.GatherScatter(wL, 1, ogs::Add, ogs::Sym);
+    for (dlong n=0;n<NnodesN1;n++)
+      wL[n] = (mdsSolver.mapB[n]>0 || wL[n]==0.0) ? 0.0 : 1.0/wL[n];
+    o_cgW = platform.malloc<dfloat>(wL);
+
+    /* preconditioner on every local copy: the D^{-1} of the JACOBI
+       preconditioner (built the same way, on the initial mesh), or 1 for
+       NONE; 0 at masked nodes */
+    if (cgJacobi) {
+      mdsSolver.SetupPseudoTime();
+      zeroL.calloc(NnodesN1);
+      o_pseudoInvDiagL = platform.malloc<dfloat>(zeroL);
+      mdsSolver.ogsMasked.Scatter(o_pseudoInvDiagL, mdsSolver.o_pseudoInvDiag,
+                                  1, ogs::NoTrans);
+    } else {
+      memory<dfloat> oneL(NnodesN1);
+      for (dlong n=0;n<NnodesN1;n++)
+        oneL[n] = (mdsSolver.mapB[n]>0) ? 0.0 : 1.0;
+      o_pseudoInvDiagL = platform.malloc<dfloat>(oneL);
+    }
+
+    cgNblocks = std::min((NnodesN1+255)/256, (dlong)256);
+    const dlong Npartial = 4*std::max(cgNblocks, (dlong)1);
+    zeroL.calloc(Npartial);
+    o_cgPartial = platform.malloc<dfloat>(zeroL);
+    h_cgPartial = platform.hostMalloc<dfloat>(Npartial);
+    cgRed.malloc(4);
+
+    if (mesh.rank==0)
+      printf("MDS: combined element-local linear solve (PCG, %s, LAST, both directions per gather-scatter and reduction)\n",
+             cgJacobi ? "JACOBI" : "NONE");
   }
 
   // Setup ALE velocity
@@ -545,5 +636,29 @@ void bns_t::Setup(platform_t& _platform, mesh_t& _mesh,
     aleRhsKernel = platform.buildKernel(fileName, kernelName, kernelInfoN1);
     kernelName = "aleBCLaplace" + suffix;
     aleBCKernel = platform.buildKernel(fileName, kernelName, kernelInfoN1);
+  }
+
+  if (mdsPseudoLocal) {
+    fileName   = oklFilePrefix + "bnsAlePseudoLocal" + suffix + oklFileSuffix;
+    kernelName = "alePseudoLocalResidual" + suffix;
+    pseudoLocalResidualKernel = platform.buildKernel(fileName, kernelName, kernelInfoN1);
+    kernelName = "alePseudoLocalUpdate" + suffix;
+    pseudoLocalUpdateKernel = platform.buildKernel(fileName, kernelName, kernelInfoN1);
+    kernelName = "alePseudoLocalPack" + suffix;
+    pseudoLocalPackKernel = platform.buildKernel(fileName, kernelName, kernelInfoN1);
+  }
+
+  if (mdsLinearLocal) {
+    fileName   = oklFilePrefix + "bnsAleLinearLocal" + suffix + oklFileSuffix;
+    kernelName = "alePcgLocalResidual" + suffix;
+    cgResidualKernel  = platform.buildKernel(fileName, kernelName, kernelInfoN1);
+    kernelName = "alePcgLocalAx" + suffix;
+    cgAxKernel        = platform.buildKernel(fileName, kernelName, kernelInfoN1);
+    kernelName = "alePcgLocalCopy" + suffix;
+    cgCopyKernel      = platform.buildKernel(fileName, kernelName, kernelInfoN1);
+    cgInitNormsKernel = platform.buildKernel(fileName, "alePcgLocalInitNorms", kernelInfoN1);
+    cgPreconDotKernel = platform.buildKernel(fileName, "alePcgLocalPreconDot", kernelInfoN1);
+    cgDotKernel       = platform.buildKernel(fileName, "alePcgLocalDot", kernelInfoN1);
+    cgUpdateKernel    = platform.buildKernel(fileName, "alePcgLocalUpdate", kernelInfoN1);
   }
 }

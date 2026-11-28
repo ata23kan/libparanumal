@@ -1,0 +1,162 @@
+/*
+
+The MIT License (MIT)
+
+Copyright (c) 2017-2022 Tim Warburton, Noel Chalmers, Jesse Chan, Ali Karakus
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+*/
+
+/* Element-local pseudo-time grid velocity ([MESH VELOCITY METHOD]
+   PSEUDOTIMELOCAL), Laplacian deformation, P1 triangles.
+
+   The grid velocity is kept in element-local (L-vector) storage, both
+   directions in one array, in the layout the ogs gather-scatter expects for
+   K = 2 fields: interleaved by node,
+
+       v[f + 2*id],   id = n + e*p_Np,   f = 0 (x), 1 (y),
+
+   i.e. [element][node][field]. This is NOT the libP field layout of the
+   vertex-velocity array rhsX, which is [element][field][node]
+   (rhsX[n + f*p_Np + e*p_Np*2]); only alePseudoLocalUpdate writes rhsX.
+
+   One step per call:
+     1. alePseudoLocalResidual: write the Dirichlet data g(t) onto the masked
+        nodes (mapB > 0) of v, then r_K = -gamma_e S_K v_K per element. With g
+        in v, the assembled r at an unmasked node is b - A v, the lifting
+        included (b = -A_IB g), so no separate right-hand side is needed.
+     2. ogsMasked.GatherScatter(r, 2, ogs::Add, ogs::Sym): assembly; masked
+        nodes have id 0 and are skipped.
+     3. alePseudoLocalUpdate: v += omega D^{-1} r at unmasked nodes (D^{-1}
+        scattered to every copy, so all copies of a node stay equal), and copy
+        v into rhsX.                                                          */
+
+@kernel void alePseudoLocalResidualTri2D(const dlong Nelements,
+                                         const dfloat t,
+                               @restrict const dfloat * x,
+                               @restrict const dfloat * y,
+                               @restrict const dfloat * z,
+                               @restrict const int    * mapB,
+                               @restrict const dfloat * ggeo,
+                               @restrict const dfloat * S,
+                               @restrict const dfloat * gamma,
+                               @restrict       dfloat * v,
+                               @restrict       dfloat * r){
+
+  for(dlong eo=0;eo<Nelements;eo+=p_NblockV;@outer(0)){
+    @shared dfloat s_qx[p_NblockV][p_Np];
+    @shared dfloat s_qy[p_NblockV][p_Np];
+
+    for(int es=0;es<p_NblockV;++es;@inner(1)){
+      for(int n=0;n<p_Np;++n;@inner(0)){
+        const dlong e = eo+es;
+        if(e<Nelements){
+          const dlong id = n + e*p_Np;
+          const int bc = mapB[id];
+
+          dfloat qx = v[0 + 2*id];
+          dfloat qy = v[1 + 2*id];
+
+          if(bc>0){
+            qx = 0.; qy = 0.;
+            bnsMeshBoundary2D(bc, t, x[id], y[id], &qx, &qy);
+            v[0 + 2*id] = qx;
+            v[1 + 2*id] = qy;
+          }
+          s_qx[es][n] = qx;
+          s_qy[es][n] = qy;
+        }
+      }
+    }
+
+    for(int es=0;es<p_NblockV;++es;@inner(1)){
+      for(int n=0;n<p_Np;++n;@inner(0)){
+        const dlong e = eo+es;
+        if(e<Nelements){
+          const dlong gid = e*p_Nggeo;
+          const dfloat Grr = ggeo[gid + p_G00ID];
+          const dfloat Grs = ggeo[gid + p_G01ID];
+          const dfloat Gss = ggeo[gid + p_G11ID];
+
+          dfloat qrr_x = 0., qrs_x = 0., qss_x = 0.;
+          dfloat qrr_y = 0., qrs_y = 0., qss_y = 0.;
+
+          #pragma unroll p_Np
+          for (int k=0;k<p_Np;k++) {
+            const dfloat Srr = S[n+k*p_Np+0*p_Np*p_Np];
+            const dfloat Srs = S[n+k*p_Np+1*p_Np*p_Np];
+            const dfloat Sss = S[n+k*p_Np+2*p_Np*p_Np];
+            const dfloat qx  = s_qx[es][k];
+            const dfloat qy  = s_qy[es][k];
+
+            qrr_x += Srr*qx;  qrs_x += Srs*qx;  qss_x += Sss*qx;
+            qrr_y += Srr*qy;  qrs_y += Srs*qy;  qss_y += Sss*qy;
+          }
+
+          const dfloat g  = gamma[e];
+          const dlong  id = n + e*p_Np;
+          r[0 + 2*id] = -g*(Grr*qrr_x + Grs*qrs_x + Gss*qss_x);
+          r[1 + 2*id] = -g*(Grr*qrr_y + Grs*qrs_y + Gss*qss_y);
+        }
+      }
+    }
+  }
+}
+
+@kernel void alePseudoLocalUpdateTri2D(const dlong Nnodes,
+                                       const dfloat omega,
+                             @restrict const int    * mapB,
+                             @restrict const dfloat * invDiag,
+                             @restrict const dfloat * r,
+                             @restrict       dfloat * v,
+                             @restrict       dfloat * rhsX){
+
+  for(dlong id=0;id<Nnodes;++id;@tile(256,@outer(0),@inner(0))){
+    const dlong e = id/p_Np;
+    const int   n = id%p_Np;
+
+    dfloat vx = v[0 + 2*id];
+    dfloat vy = v[1 + 2*id];
+
+    if(mapB[id]<=0){ // unmasked: one Jacobi-scaled step
+      const dfloat s = omega*invDiag[id];
+      vx += s*r[0 + 2*id];
+      vy += s*r[1 + 2*id];
+      v[0 + 2*id] = vx;
+      v[1 + 2*id] = vy;
+    }
+
+    rhsX[n + 0*p_Np + e*p_Np*2] = vx;  // X velocity, libP layout
+    rhsX[n + 1*p_Np + e*p_Np*2] = vy;  // Y velocity
+  }
+}
+
+/* Copy two libP field vectors (one per direction, [element][node]) into the
+   interleaved ogs layout v[f + 2*id]. Used once, after the converged start. */
+@kernel void alePseudoLocalPackTri2D(const dlong Nnodes,
+                           @restrict const dfloat * qx,
+                           @restrict const dfloat * qy,
+                           @restrict       dfloat * v){
+
+  for(dlong id=0;id<Nnodes;++id;@tile(256,@outer(0),@inner(0))){
+    v[0 + 2*id] = qx[id];
+    v[1 + 2*id] = qy[id];
+  }
+}

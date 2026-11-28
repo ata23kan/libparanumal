@@ -126,6 +126,40 @@ public:
   dfloat mdsPseudoOmega;            // Jacobi weight = pseudo-time step
   deviceMemory<dfloat> o_GvPseudo;  // gathered v per direction, kept between calls
 
+  /* Element-local variant ([MESH VELOCITY METHOD] PSEUDOTIMELOCAL, 2D
+     Laplacian): the same Jacobi step on element-local storage, both
+     directions together, one ogsMasked gather-scatter per call (see
+     bnsAlePseudoLocalTri2D.okl). The converged start is shared with
+     PSEUDOTIME. Layout of o_vPseudoL and o_rPseudoL is the ogs layout for
+     K=2 fields, [element][node][field]: v[f + 2*(n + e*Np)].               */
+  int mdsPseudoLocal;
+  deviceMemory<dfloat> o_vPseudoL;        // grid velocity, kept between calls
+  deviceMemory<dfloat> o_rPseudoL;        // residual work array
+  deviceMemory<dfloat> o_pseudoInvDiagL;  // 1/diag(A) on every copy, [element][node]
+  kernel_t pseudoLocalResidualKernel, pseudoLocalUpdateKernel, pseudoLocalPackKernel;
+  void MoveMeshPseudoLocal(deviceMemory<dfloat>& o_rhsX, const dfloat T);
+
+  /* Combined element-local linear solve ([MESH VELOCITY METHOD]
+     LINEARSOLVELOCAL, 2D Laplacian): the LINEARSOLVE algorithm (Jacobi or
+     no preconditioner, PCG, initial guess LAST, same tolerance and stopping
+     criterion) with both directions in one element-local array, sharing
+     every gather-scatter and every global reduction; the fair linear-solve
+     counterpart of PSEUDOTIMELOCAL (see bnsAleLinearLocalTri2D.okl).
+     K=2 arrays use the ogs layout [element][node][field].                  */
+  int mdsLinearLocal;
+  deviceMemory<dfloat> o_cgU;        // solution incl. Dirichlet data (LAST), K=2
+  deviceMemory<dfloat> o_cgRB;       // residual and rhs, K=4
+  deviceMemory<dfloat> o_cgR, o_cgZ, o_cgP, o_cgAp;  // PCG vectors, K=2
+  deviceMemory<dfloat> o_cgW;        // 1/multiplicity, 0 at masked nodes
+  deviceMemory<dfloat> o_cgPartial;  // per-block partial sums
+  pinnedMemory<dfloat> h_cgPartial;
+  memory<dfloat> cgRed;              // reduced sums (host)
+  dlong cgNblocks;
+  kernel_t cgResidualKernel, cgInitNormsKernel, cgPreconDotKernel;
+  kernel_t cgAxKernel, cgDotKernel, cgUpdateKernel, cgCopyKernel;
+  int MoveMeshLinearLocal(deviceMemory<dfloat>& o_rhsX, const dfloat T);
+  void CgReduce(const int K, dfloat* out);
+
   dfloat mdsTOL, mdsLambda, mdsMu;
   int mdsNfields, Niter;
   memory<dfloat> mapB;  // boundary flag of face nodes
