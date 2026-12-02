@@ -21,14 +21,14 @@
 
 \title{The linear-elasticity grid velocity\\[4pt]\large Fixes, element-local and pseudo-time variants, and the stability of the step}
 \author{}
-\date{November 27, 2026}
+\date{November 28, 2026}
 
 \begin{document}
 \sloppy
 \maketitle
 
 \begin{abstract}
-The grid velocity of the moving-mesh Galerkin--Boltzmann solver can also be computed from a linear-elasticity problem (\texttt{[MDS DEFORMATION METHOD] LINEARELASTIC}) instead of the stiffness-weighted Laplacian. This note records what was needed to make that path usable and comparable with the Laplacian one. The elasticity solve did not converge at all, because the elasticity operator kernel lacked an argument that the operator call passes to every kernel since the stiffness-weighted Laplacian was introduced; with the argument added, Dirichlet conditions on the moving body and on the fixed physical/PML interface work together. The cross terms of the element operator had $\lambda$ and $\mu$ interchanged, which makes the element matrix indefinite; with Dirichlet conditions on every boundary the assembled system is nevertheless unchanged, because the difference is a null Lagrangian, so earlier results with all-Dirichlet boundaries are not affected. The Lam\'e parameters are now settings (\texttt{[MDS LAMBDA]}, \texttt{[MDS MU]}), the element stiffness $\gamma_e$ of the Laplacian can optionally scale them (\texttt{[MDS LINEAR ELASTIC GAMMA SCALING]}), the boundary kernels use all threads of a block, the Jacobi preconditioner exists for elasticity, and \texttt{PSEUDOTIMELOCAL} and \texttt{LINEARSOLVELOCAL} are available for elasticity. The pseudo-time step needs a smaller weight than for the Laplacian: on the airfoil mesh $\lambda_{\max}(D^{-1}A)=2.39$ for elasticity against $1.63$ for the Laplacian, so $\omega=1$ is unstable from the first step and $\omega\le1/2$ is recommended. Estimates marked \heur\ are heuristics.
+The grid velocity of the moving-mesh Galerkin--Boltzmann solver can also be computed from a linear-elasticity problem (\texttt{[MDS DEFORMATION METHOD] LINEARELASTIC}) instead of the stiffness-weighted Laplacian. This note records what was needed to make that path usable and comparable with the Laplacian one. The elasticity solve did not converge at all, because the elasticity operator kernel lacked an argument that the operator call passes to every kernel since the stiffness-weighted Laplacian was introduced; with the argument added, Dirichlet conditions on the moving body and on the fixed physical/PML interface work together. The cross terms of the element operator had $\lambda$ and $\mu$ interchanged, which makes the element matrix indefinite; with Dirichlet conditions on every boundary the assembled system is nevertheless unchanged, because the difference is a null Lagrangian, so earlier results with all-Dirichlet boundaries are not affected. The Lam\'e parameters are now settings (\texttt{[MDS LAMBDA]}, \texttt{[MDS MU]}), the element stiffness $\gamma_e$ of the Laplacian can optionally scale them (\texttt{[MDS LINEAR ELASTIC GAMMA SCALING]}), the boundary kernels use all threads of a block, the Jacobi preconditioner exists for elasticity, and \texttt{PSEUDOTIMELOCAL} and \texttt{LINEARSOLVELOCAL} are available for elasticity. The pseudo-time step needs a smaller weight than for the Laplacian: on the airfoil mesh $\lambda_{\max}(D^{-1}A)=2.39$ for elasticity against $1.63$ for the Laplacian, so $\omega=1$ is unstable from the first step and $\omega\le1/2$ is recommended. On four MareNostrum~5 GPUs, in the extreme rod case with $\gamma$ scaling, elasticity ends with a minimum relative Jacobian of $0.718$ (the stiffness-weighted Laplacian: $0.622$), the local linear solve and the pseudo-time step cost the same as for the Laplacian ($90$ and $60$\,s), and the pseudo-time step with $\omega=1/2$ and $1/4$ completes the run with a constant, slightly less strained offset of the minimum Jacobian. Without $\gamma$ scaling the near-body elements are crushed: the flow solver exceeds its fixed time step limit after $t\approx7$, and the pseudo-time step inverts elements after $t\approx3$. The last sections compare the distance-based stiffening $\gamma_e$ with the Jacobian-based stiffening of Tezduyar and coworkers and show that the stability bound of the step does not depend on any element-wise stiffening, only on the element shapes. Estimates marked \heur\ are heuristics.
 \end{abstract}
 
 \section{The elasticity problem}
@@ -116,8 +116,23 @@ For elasticity, $\omega=1$ is unstable from the first step, whereas for the Lapl
 \begin{itemize}[nosep]
 \item \emph{Deformation.} $D$ is built once on the initial mesh while $A$ uses the current geometry; $\lambda_{\max}$ drifts as elements distort, the effect that made $\omega=1$ fail for the Laplacian in the extreme rod case.
 \item \emph{Poisson ratio.}\heur\ The coupling terms scale with $\lambda$; as $\lambda/\mu$ grows ($\nu\to1/2$), the off-diagonal part grows relative to the diagonal and so does $\lambda_{\max}$. The values above are for $\nu=0.37$; a larger $\lambda/\mu$ needs a smaller $\omega$.
-\item \emph{$\gamma$ scaling.} Scaling an element's contribution by $\gamma_e$ changes the relative weight of neighbouring rows; the table is for $\gamma_e=1$ and should be recomputed with the scaling.
+\item \emph{$\gamma$ scaling.} Scaling an element's contribution by $\gamma_e$ changes the relative weight of neighbouring rows. On the fine rod mesh this has no visible effect on $\lambda_{\max}$ (Table~\ref{tab:lmaxrod}), and Section~\ref{sec:elembound} shows why: the element-wise bound does not depend on $\gamma_e$.
 \end{itemize}
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lcccc}
+\toprule
+operator & $\lambda_{\max}(D^{-1}A)$ & stable for & Gershgorin bound & guaranteed for \\
+\midrule
+Laplacian, $\gamma$ weighting (bns) & 1.63 & $\omega<1.23$ & 2.00 & $\omega<1.00$ \\
+elasticity, uniform & 2.44 & $\omega<0.82$ & 3.43 & $\omega<0.58$ \\
+elasticity, $\gamma$ scaling & 2.44 & $\omega<0.82$ & 3.47 & $\omega<0.58$ \\
+\bottomrule
+\end{tabular}
+\caption{As Table~\ref{tab:lmax}, on the initial fine rod mesh (89{,}963 triangles with PML), P1.}
+\label{tab:lmaxrod}
+\end{table}
 A scaling that is stable on any mesh and for any $\lambda/\mu$ is the $\ell_1$ diagonal $d_i=\sum_j|a_{ij}|$, for which $\lambda_{\max}(D_{\ell_1}^{-1}A)\le1$ for every symmetric $A$; it can be built on the current geometry with one gather, exactly as proposed for the Laplacian, and would remove the need to choose $\omega$ for elasticity. The lag model of the Laplacian note carries over unchanged: each eigenmode of $D^{-1}A$ trails its target by $\tau_\lambda=\Delta t_{\text{call}}/(\omega\lambda)$; the smallest eigenvalues of the two operators are of the same order on the same mesh\heur, so the lag of the smooth modes is of similar size, and a smaller $\omega$ increases it in proportion.
 
 \textbf{Recommendation.} $\omega\le1/2$ for elasticity, with $\lambda_{\max}$ checked on the mesh of the case (the computation takes a minute on the host), or the $\ell_1$ diagonal.
@@ -144,11 +159,124 @@ method (tolerance $10^{-8}$) & loop, uniform (s) & loop, $\gamma$ scaling (s) & 
 
 On one GPU the reductions are cheap, so \texttt{LINEARSOLVELOCAL} is not faster than the gathered solve; its gain is on several ranks, as for the Laplacian. Two ranks on the same GPU reproduce the one-rank results ($\Jmin$ within $4\times10^{-10}$ for the solves and $10^{-12}$ for the pseudo-time step), with loops of $14.0$\,s (\texttt{LINEARSOLVE}), $12.3$\,s (\texttt{LINEARSOLVELOCAL}) and $4.8$\,s (\texttt{PSEUDOTIMELOCAL}) with $\gamma$ scaling. At tolerance $10^{-3}$ the elasticity loop is about 5\% longer than the Laplacian one ($5.7$ against $5.5$\,s): the coupled element operator needs four reference contractions per field instead of three. For the same motion, $\gamma$ scaling raises $\Jmin$ from $0.99766$ to $0.99925$; the stiffness-weighted Laplacian gives $0.99886$.
 
+\section{MareNostrum 5: extreme rod case}
+\label{sec:mn5}
+
+\begin{sloppypar}The settings are those of the Laplacian runs in the pseudo-time note: fine rod mesh (89{,}963 triangles with PML), extreme deformation, P3, SARK4, CFL $1$ ($\Delta t\approx2.55\times10^{-4}$, 39{,}284 steps), $T=10$, four ranks with one H100 GPU each, Jacobi PCG with \texttt{LAST}, tolerance $10^{-3}$ and \texttt{ABS/REL-RHS-2NORM}, no \texttt{MoveMesh} timer; $\lambda=1$, $\mu=0.35$. With \emph{X} one of \texttt{LinearSolve}, \texttt{LinearSolveLocal}, \texttt{PseudoTimeLocal} ($\omega=1/2$) and \texttt{PseudoTimeLocalW025} ($\omega=1/4$), the rc files are \texttt{setups/gridVelocity/setupMdsExtremeLinElastic\emph{X}GammaMN5Tri2D.rc}; the uniform runs used the same files with \texttt{[MDS LINEAR ELASTIC GAMMA SCALING] FALSE}. The uniform pseudo-time run with $\omega=1/4$ was not made, since the uniform operator is not a usable configuration for this case (below).\end{sloppypar}
+
+\begin{table}[h]
+\centering\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{lcccccc}
+\toprule
+ & \multicolumn{3}{c}{elasticity, $\gamma$ scaling} & \multicolumn{3}{c}{Laplacian, $\gamma$ weighting} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+method & loop (s) & \texttt{MoveMesh} (s) & $\Jmin(10)$ & loop (s) & \texttt{MoveMesh} (s) & $\Jmin(10)$ \\
+\midrule
+\texttt{LINEARSOLVE} & 124.0 & 72.3 & 0.71782 & 158.3 & 106.6 & 0.6220 \\
+\texttt{LINEARSOLVELOCAL} & 89.9 & 38.2 & 0.71782 & 88.5 & 36.8 & 0.6220 \\
+\texttt{PSEUDOTIMELOCAL}, $\omega=1/2$ & 60.2 & 8.5 & 0.71984 & 59.5 & 7.8 & 0.6224 \\
+\texttt{PSEUDOTIMELOCAL}, $\omega=1/4$ & 59.8 & 8.1 & 0.72323 & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\caption{Extreme rod case on four H100 GPUs, $T=10$. \texttt{MoveMesh} is estimated as the time loop minus the flow time of the Laplacian runs, $51.7$\,s (same mesh, time step and flow solver).\heur\ Laplacian values from the pseudo-time note.}
+\label{tab:mn5}
+\end{table}
+
+\textbf{$\gamma$ scaling.} All four runs complete (Table~\ref{tab:mn5}). The gathered and the local solve agree to $1.3\times10^{-7}$ in $\Jmin$ at every report and take one iteration in every sampled call; the converged start of the pseudo-time runs takes 50 conjugate-gradient iterations. With the same stiffening, elasticity leaves the mesh in a clearly better state than the Laplacian: $\Jmin=0.718$ at $T=10$ against $0.622$, i.e.\ $28\%$ instead of $38\%$ compression of the worst element.
+
+\textbf{Cost.} The local solve and the pseudo-time step cost the same as for the Laplacian, to within $1.4$\,s; the pseudo-time step is $1.49\times$ faster than the local solve, as for the Laplacian, and brings \texttt{MoveMesh} to about $14\%$ of the loop. The coupled element operator is more work per call, but at $22{,}500$ elements per rank the call is latency-bound, so this does not show. The gathered elasticity solve is $34$\,s faster than the gathered Laplacian one, because it is one coupled system with one set of reductions per iteration instead of one solve per direction.
+
+\textbf{Lag.} The pseudo-time mesh is slightly less strained than that of the solve, as for the Laplacian on the rod:
+
+\begin{center}\small
+\begin{tabular}{lcccc}
+\toprule
+ & $t=1$ & $t=5$ & $t=10$ & relative to $1-\Jmin$ at $t=10$ \\
+\midrule
+$\Jmin^{\text{PT}}-\Jmin^{\text{LS}}$, $\omega=1/2$ & $1.69\times10^{-3}$ & $1.89\times10^{-3}$ & $2.02\times10^{-3}$ & $0.7\%$ \\
+$\Jmin^{\text{PT}}-\Jmin^{\text{LS}}$, $\omega=1/4$ & $4.46\times10^{-3}$ & $6.32\times10^{-3}$ & $5.41\times10^{-3}$ & $1.9\%$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The offset is established within the first one or two time units and then stays between $1.88$ and $2.02\times10^{-3}$ ($\omega=1/2$) and between $5.4$ and $6.6\times10^{-3}$ ($\omega=1/4$), so the lag does not accumulate. Halving $\omega$ multiplies it by $2.6$ to $3.5$ over the reports; the lag model predicts $\tau\propto1/\omega$, i.e.\ a factor $2$, but $\Jmin$ is the extreme value of a field, not a linear functional of the lag, so an exact factor is not expected.\heur\ The offset is about five times that of the Laplacian ($4\times10^{-4}$, $0.1\%$ of the compression), consistent with the smaller $\omega$ the elasticity step needs. Whether the offset reaches the forces, as checked for the Laplacian on the plunging airfoil, has not been measured.
+
+\textbf{Uniform elasticity.} Without $\gamma$ scaling the deformation is not kept away from the small elements next to the rod. The two solves give the same mesh ($\Jmin$ within $5\times10^{-6}$), which stays valid to $T=10$ but reaches $\Jmin=0.317$ at $t=7$ and $0.118$ at $t=10$. The flow solution becomes \texttt{NaN} between $t=7$ and $t=8$: bns fixes the time step once, from the smallest element of the initial mesh (\texttt{bnsRun.cpp}), and the crushed elements violate it. The pseudo-time step with $\omega=1/2$ follows the solve to $t=3$ ($\Jmin=0.6295$ against $0.6292$) and then inverts a cluster of elements before $t=4$, while the solve still has $\Jmin=0.54$ there. A collapse within one time unit from a valid mesh points to the stability limit rather than to the lag, which grows slowly: the distorted near-rod elements raise $\lambda_{\max}(D^{-1}A)$ past $2/\omega=4$ (Section~\ref{sec:elembound}).\heur\
+
+\section{Distance-based and Jacobian-based stiffening}
+\label{sec:stiffening}
+
+The uniform runs show that a deformation this large needs a stiffness that varies over the mesh, as is well known for elasticity-based mesh motion. Two families are common.
+
+\textbf{Jacobian-based stiffening.} Tezduyar and coworkers (e.g.\ Stein, Tezduyar and Benney, 2003) multiply the element contribution by $(J_0/J_e)^{\chi}$, with $J_e$ the element Jacobian (area), $J_0$ an arbitrary scale and a stiffening power $\chi\ge0$: small elements become stiffer than large ones. This uses the element size as a stand-in for the distance to the moving body, which is valid when the mesh generator places small elements near the walls. On a uniform mesh $J_e$ is the same everywhere and the stiffening is uniform, although the strain still concentrates next to the moving body, where the gradient of the prescribed motion is largest. The stiffening then protects nothing.
+
+\textbf{Distance-based stiffening.} The stiffness $\gamma_e$ of mds (\texttt{SetupDiffusionCoefficientTri2D}) is
+\begin{equation}
+\gamma_e=\gamma_{\min}+(1-\gamma_{\min})\,\frac{1}{N_p}\sum_{n=1}^{N_p}\frac{1}{(d_n/\bar L+1)^2},\qquad \gamma_{\min}=10^{-4},
+\end{equation}
+with $d_n$ the distance from node $n$ of the element to the nearest tagged boundary edge of a non-PML element and $\bar L$ the mean length of these edges; PML elements keep $\gamma_{\min}$. It targets the cause directly and works on any mesh grading. The same idea, a diffusivity that decreases with the distance to the moving surfaces, is used by L\"ohner and Yang (1996) for the Laplacian mesh velocity. On the rod mesh $\gamma_e$ ranges from $4.2\times10^{-4}$ to $0.92$ in the physical domain.
+
+Two properties of this $\gamma_e$ are worth noting:
+\begin{itemize}[nosep]
+\item \emph{It is frozen.} $\gamma_e$ is computed once, at setup, on the initial mesh. If $J_e$ is taken on the current mesh, the Jacobian-based stiffening reacts to the deformation: an element that is being compressed becomes stiffer, which corrects itself. $\gamma_e$ does not. For the rod this does not matter, because the nodes near the rod move with it and their distance to it barely changes. It would matter for a body approaching a wall or two bodies in relative motion, where the frozen distances become wrong. Recomputing $\gamma_e$ in the run needs the distance search, currently a brute-force loop over all boundary edges.
+\item \emph{Its length scale is the boundary resolution.} $\gamma_e$ falls to $1/4$ at $d=\bar L$ and to $1/9$ at $d=2\bar L$. On the fine rod mesh the tagged edges are
+\begin{center}\small
+\begin{tabular}{lcc}
+\toprule
+boundary & edges & mean length \\
+\midrule
+tag 1, rod (moving) & 548 & 0.0150 \\
+tag 10 & 255 & 0.0149 \\
+tag 6, bounding box (fixed) & 334 & 0.150 \\
+all, $\bar L$ & 1137 & 0.0545 \\
+\bottomrule
+\end{tabular}
+\end{center}
+so the stiff region is a few element layers around the rod. Refining the rod surface reduces $\bar L$ and shrinks the stiff region in physical units, so the stiffening still depends on the mesh, through the boundary resolution rather than the element size. The fixed bounding box receives the same profile as the rod, although its elements need no protection. A body length scale in place of $\bar L$, and the distance to the moving boundaries only, would make the stiffening purely geometric.
+\end{itemize}
+
+\textbf{A combination without the uniform-mesh problem.} The two can be combined with the ratio of the Jacobians instead of the Jacobian itself,
+\begin{equation}
+\gamma_e(t)=\gamma_e^{\text{dist}}\left(\frac{J_e^0}{J_e(t)}\right)^{\chi},
+\end{equation}
+with $J_e^0$ the Jacobian of element $e$ on the initial mesh. The second factor is $1$ on the initial mesh whatever its grading, and it acts only on elements that are actually compressed. The relative Jacobian per element is already computed for the $\Jmin$ diagnostic. A changing $\gamma_e$ requires the diagonal $D$, which for the pseudo-time step is built once, to be rebuilt when $\gamma_e$ changes.
+
+\section{The stability bound does not depend on the stiffening}
+\label{sec:elembound}
+
+Let $A=\sum_KA_K$ be assembled from element matrices $A_K$ with diagonals $D_K$, and $D=\sum_KD_K$ the diagonal of $A$ (restricted to the unknowns, as $A$). With $\mu_K=\lambda_{\max}(D_K^{-1}A_K)$, i.e.\ $\bv_K^TA_K\bv_K\le\mu_K\,\bv_K^TD_K\bv_K$,
+\begin{equation}
+\bv^TA\bv=\sum_K\bv_K^TA_K\bv_K\le\sum_K\mu_K\,\bv_K^TD_K\bv_K\le\Big(\max_K\mu_K\Big)\,\bv^TD\bv ,
+\qquad\text{so}\qquad
+\lambda_{\max}(D^{-1}A)\le\max_K\mu_K .
+\end{equation}
+Multiplying $A_K$ by any element constant, $\gamma_e$ or $(J_e^0/J_e)^\chi$, multiplies $D_K$ by the same constant and leaves $\mu_K$ unchanged. The bound depends only on the element shapes (and on $\lambda/\mu$), not on any element-wise stiffening. For P1, $\mathrm{tr}(D_K^{-1}A_K)$ equals the number of element unknowns and the rank is that number minus the rigid modes, so $\mu_K\in[3/2,3)$ for the Laplacian and $\mu_K\in[2,6)$ for elasticity, the upper end approached by degenerate elements. On the initial fine rod mesh:
+
+\begin{center}\small
+\begin{tabular}{lcccc}
+\toprule
+ & $\min_K\mu_K$ & median & $\max_K\mu_K$ & global $\lambda_{\max}(D^{-1}A)$ \\
+\midrule
+Laplacian & 1.500 & 1.554 & 2.246 & 1.63 \\
+elasticity & 2.954 & 3.310 & 3.877 & 2.44 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The bound is not tight, but it is cheap and guaranteed. For elasticity with $\omega=1/2$ it guarantees stability as long as every element has $\mu_K<4$; on the initial mesh the largest is $3.88$, a margin of only $3\%$. The step is still far from unstable on that mesh (global $2.44$), but the bound shows which elements decide: the most distorted ones. This gives three consequences.
+\begin{itemize}[nosep]
+\item A stiffening affects the stability of the step only through the element shapes it preserves. The $\gamma$-scaled runs kept the near-rod elements well shaped and stayed stable with $\omega=1/2$; the uniform run distorted them and became unstable (Section~\ref{sec:mn5}).\heur\
+\item $\max_K\mu_K$ is a purely element-local quantity: a $6\times6$ eigenvalue problem per P1 element, or the bound $\mu_K\le\max_i\sum_j|(A_K)_{ij}|/(A_K)_{ii}$ without an eigenvalue solve. Computed on the current mesh in a kernel and reduced once per report, it is a run-time stability monitor, and $\omega<2/\max_K\mu_K$ is a weight that is stable on the current mesh by construction.
+\item The $\ell_1$ diagonal of Section~\ref{sec:stability} remains the alternative that needs no $\omega$ at all.
+\end{itemize}
+
 \section{Open items}
 
 \begin{itemize}[nosep]
-\item $\lambda_{\max}(D^{-1}A)$ for elasticity on the fine rod mesh, with and without $\gamma$ scaling, before the extreme case;
-\item MareNostrum runs of the extreme rod case with \texttt{LINEARSOLVE}, \texttt{LINEARSOLVELOCAL} and \texttt{PSEUDOTIMELOCAL} for elasticity, with and without $\gamma$ scaling, and the comparison with the Laplacian;
+\item whether the larger mesh lag of the elasticity pseudo-time step reaches the forces (the plunging airfoil with elasticity and a tightly converged reference);
+\item the run-time monitor $\max_K\mu_K$ on the current mesh, and $\omega$ chosen from it;
+\item $\gamma_e$ with a body length scale and the distance to the moving boundaries only, and the factor $(J_e^0/J_e)^\chi$ for feedback;
 \item a count of all solver iterations over a run (the diagnostics report only the call before each report);
 \item the $\ell_1$ diagonal for elasticity, which removes the choice of $\omega$;
 \item a case with a traction-free boundary, the only case where the corrected cross terms change the result;

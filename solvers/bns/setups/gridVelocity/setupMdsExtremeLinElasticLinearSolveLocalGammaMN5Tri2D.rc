@@ -1,0 +1,131 @@
+# MN5 A/B test of the grid-velocity method with LINEAR ELASTICITY, extreme
+# rod case (fine mesh, T = 10), the elasticity counterpart of
+# setupMdsExtreme{LinearSolve,LinearSolveLocal,PseudoTimeLocal}MN5Tri2D.rc.
+# The four files setupMdsExtremeLinElastic*GammaMN5Tri2D.rc differ only in
+# [MESH VELOCITY METHOD], [PSEUDO TIME JACOBI WEIGHT] and [OUTPUT FILE NAME];
+# [MDS LINEAR ELASTIC GAMMA SCALING] FALSE gives the uniform operator.
+# This run: the element-local coupled Jacobi-PCG solve, gamma scaling
+#
+# Stability of PSEUDOTIMELOCAL: on this mesh lambda_max(D^{-1}A) = 2.44 for
+# elasticity (Laplacian: 1.63), so omega < 0.82 on the initial mesh; omega = 1
+# is unstable. omega = 0.5 (margin 1.64) and omega = 0.25 (margin 3.3) are run
+# because lambda_max grows as the mesh deforms.
+
+[FORMAT]
+2.0
+
+[DATA FILE]
+data/bnsAleExtreme2D.h
+
+[ALE TEST]
+SOLVEMESH
+
+# LINEARSOLVE | LINEARSOLVELOCAL | PSEUDOTIMELOCAL (LINEARELASTIC: no PSEUDOTIME)
+[MESH VELOCITY METHOD]
+LINEARSOLVELOCAL
+
+# PSEUDOTIMELOCAL: v <- v + omega D^{-1}(b - A v)
+[PSEUDO TIME JACOBI WEIGHT]
+0.5
+
+[MESH FILE]
+mesh/flexible_rod_pml_fine.msh
+
+[MESH DIMENSION]
+2
+
+[ELEMENT TYPE] # number of edges
+3
+
+[POLYNOMIAL DEGREE]
+3
+
+[THREAD MODEL]
+CUDA
+
+[PLATFORM NUMBER]
+0
+
+[DEVICE NUMBER]
+0
+
+[VISCOSITY]
+0.001
+
+[SPEED OF SOUND]
+1.0
+
+[PML PROFILE ORDER]
+4
+
+[PML SIGMAX MAX]
+50
+
+[PML SIGMAY MAX]
+50
+
+[PML INTEGRATION]
+COLLOCATION
+
+[TIME INTEGRATOR]
+SARK4
+
+[START TIME]
+0
+
+[FINAL TIME]
+10
+
+[OUTPUT INTERVAL]
+1
+
+# no field output, so file I/O does not enter the timing
+[OUTPUT TO FILE]
+FALSE
+
+# TRUE times every MoveMesh call but adds a device sync + barrier at both
+# ends of each call: use it in a separate run, not in the timed A/B.
+[MOVEMESH TIMING]
+FALSE
+
+[REPORT FORCES]
+FALSE
+
+# prefix of the diagnostics CSV (min relative Jacobian, iterations)
+[OUTPUT FILE NAME]
+/gpfs/scratch/etur79/atakan/performance/elasticity/ExtremeLinElasticLinearSolveLocalGamma
+
+
+#################################################
+################## MDS Options ##################
+#################################################
+
+[MDS DEFORMATION METHOD]
+LINEARELASTIC
+
+# Lame parameters (Poisson ratio lambda/(2(lambda+mu)) = 0.37)
+[MDS LAMBDA]
+1.0
+
+[MDS MU]
+0.35
+
+# TRUE: lambda and mu scaled per element by the LAPLACIAN stiffness gamma_e
+[MDS LINEAR ELASTIC GAMMA SCALING]
+TRUE
+
+[MDS LINEAR SOLVER]
+PCG
+
+# ABS/REL-RHS-2NORM  ->  TOL = tol^2 * ||b||^2 (as in the Laplacian MN5 runs)
+[MDS LINEAR SOLVER STOPPING CRITERION]
+ABS/REL-RHS-2NORM
+
+[MDS SOLVER TOLERANCE]
+1.0e-3
+
+[MDS INITIAL GUESS STRATEGY]
+LAST
+
+[MDS PRECONDITIONER]
+JACOBI
